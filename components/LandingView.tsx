@@ -29,7 +29,7 @@ type StudioModuleId = 'grids' | 'synapse' | 'lenses' | 'portals' | 'canvas' | 'f
 
 const PREVIEW_SNIPPETS: Record<PreviewTab, { endpoint: string; code: string; meta: string }> = {
   query: {
-    endpoint: 'POST https://kedaikopi-prod.nurdb.tech/query',
+    endpoint: 'POST https://prod-kedaikopi-a7f9c2d1.nurdb.tech/query',
     meta: '4 baris · 3.8 ms',
     code: `SELECT
   sku,
@@ -45,7 +45,7 @@ LIMIT 4;`,
     endpoint: '200 OK · application/json',
     meta: 'Schema-on-Read JSON + Relasional',
     code: `{
-  "vaultId": "kedaikopi-prod",
+  "vaultId": "prod-kedaikopi-a7f9c2d1",
   "durationMs": 3.8,
   "rows": [
     {
@@ -64,12 +64,12 @@ LIMIT 4;`,
 }`,
   },
   nur: {
-    endpoint: 'kedaikopi-prod.nur · Kontainer Portabel',
+    endpoint: 'prod-kedaikopi-a7f9c2d1.nur · Kontainer Portabel',
     meta: 'SHA-256 Terverifikasi',
     code: `{
   "format": "nurdb-container",
   "version": "1.0.0",
-  "vaultId": "kedaikopi-prod",
+  "vaultId": "prod-kedaikopi-a7f9c2d1",
   "checksumSha256": "8c4e7b19...a21f90d4",
   "payload": {
     "tables": ["products", "orders"],
@@ -118,9 +118,9 @@ export function LandingView() {
           <div className="mx-auto max-w-7xl px-4 py-14 sm:px-6 sm:py-20 lg:px-8 lg:py-24">
             <div className="grid items-center gap-12 lg:grid-cols-12">
               <motion.div
-                initial={{ opacity: 0, y: 12 }}
+                initial={false}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.35 }}
+                transition={{ duration: 0.25 }}
                 className="min-w-0 space-y-6 lg:col-span-6"
               >
                 <p className="font-mono text-xs font-medium tracking-wider text-[#2563EB] uppercase dark:text-[#60A5FA]">
@@ -168,9 +168,9 @@ export function LandingView() {
 
               {/* Interactive Vault Preview Workbench */}
               <motion.div
-                initial={{ opacity: 0, y: 16 }}
+                initial={false}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.4, delay: 0.08 }}
+                transition={{ duration: 0.3 }}
                 className="min-w-0 lg:col-span-6"
               >
                 <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm dark:border-[#232732] dark:bg-[#13161C]">
@@ -224,7 +224,9 @@ export function LandingView() {
                   </pre>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-4 py-3 text-xs text-slate-500 dark:border-[#232732] dark:bg-[#101319] dark:text-[#9CA3AF]">
-                    <span className="font-mono">https://[vault-id].nurdb.tech</span>
+                    <span className="truncate font-mono">
+                      https://&lt;apps_id&gt;-&lt;project_id&gt;-&lt;nurdb_uuid&gt;.nurdb.tech
+                    </span>
                     <Link
                       href="/console"
                       className="inline-flex items-center gap-1 font-semibold text-[#2563EB] hover:underline dark:text-[#60A5FA]"
@@ -372,7 +374,7 @@ export function LandingView() {
                       </h3>
                     </div>
                     <span className="font-mono text-xs text-slate-500 dark:text-[#9CA3AF]">
-                      kedaikopi-prod
+                      prod-kedaikopi-a7f9c2d1
                     </span>
                   </div>
 

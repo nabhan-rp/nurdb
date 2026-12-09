@@ -41,8 +41,8 @@ export const COPY = {
       items: [
         {
           index: '01',
-          title: 'Isolasi Multi-Vault per Proyek',
-          desc: 'Setiap aplikasi mendapatkan subdomain unik [vault-id].nurdb.tech dan endpoint nurdb.vz.gay/v1/[vault-id] yang terpisah secara fisik untuk keamanan data maksimal.',
+          title: 'Isolasi 3-Tingkat per Akun, Project & Apps',
+          desc: 'Setiap aplikasi mendapatkan subdomain unik <apps_id>-<project_id>-<nurdb_uuid>.nurdb.tech dan jalur nurdb.vz.gay/v1/<id> yang terisolasi penuh setelah aktivasi layanan.',
           span: 'wide',
         },
         {
@@ -184,8 +184,8 @@ export const COPY = {
       items: [
         {
           index: '01',
-          title: 'Per-Project Multi-Vault Isolation',
-          desc: 'Every application receives a dedicated [vault-id].nurdb.tech subdomain and nurdb.vz.gay/v1/[vault-id] endpoint with strict physical data separation.',
+          title: '3-Tier Isolation per Account, Project & App',
+          desc: 'Every database receives a dedicated <apps_id>-<project_id>-<nurdb_uuid>.nurdb.tech subdomain and nurdb.vz.gay/v1/<id> route with strict separation after service activation.',
           span: 'wide',
         },
         {

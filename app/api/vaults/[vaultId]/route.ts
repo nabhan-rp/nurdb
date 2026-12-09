@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSessionFromRequest, verifySameOriginCsrf } from '@/lib/server-auth';
 import {
   deleteVaultRecord,
+  getNurAccountProfile,
   getOwnedVault,
   getVaultBranches,
   updateVaultSettings,
@@ -18,10 +19,11 @@ export async function GET(req: NextRequest, context: RouteContext) {
   const { vaultId } = await context.params;
   const vault = getOwnedVault(session.sub, vaultId);
   if (!vault) {
-    return NextResponse.json({ error: 'Vault tidak ditemukan.' }, { status: 404 });
+    return NextResponse.json({ error: 'Database tidak ditemukan.' }, { status: 404 });
   }
   const branches = getVaultBranches(session.sub, vault.id);
-  return NextResponse.json({ vault, branches });
+  const account = getNurAccountProfile(session.sub);
+  return NextResponse.json({ account, vault, branches });
 }
 
 export async function PATCH(req: NextRequest, context: RouteContext) {
@@ -65,9 +67,9 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
   const { vaultId } = await context.params;
-  const deleted = deleteVaultRecord(session.sub, vaultId);
-  if (!deleted) {
-    return NextResponse.json({ error: 'Vault tidak ditemukan.' }, { status: 404 });
+  const res = deleteVaultRecord(session.sub, vaultId);
+  if (!res.ok) {
+    return NextResponse.json({ error: res.error }, { status: res.status });
   }
   return NextResponse.json({ deleted: true, vaultId });
 }

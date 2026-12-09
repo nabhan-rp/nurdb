@@ -3,13 +3,51 @@
 
 PRAGMA foreign_keys = ON;
 
+-- Explicit NurDB service activation per VZ Account (`accounts.vz.gay` sub)
+CREATE TABLE IF NOT EXISTS nurdb_accounts (
+  owner_sub TEXT PRIMARY KEY,
+  nurdb_uuid TEXT UNIQUE,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  activated_at TEXT NOT NULL,
+  suspended_at TEXT DEFAULT NULL,
+  deleted_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+-- Permanent tombstone registry: deleted `nurdb_uuid` values are NEVER reclaimed or reissued
+CREATE TABLE IF NOT EXISTS nurdb_uuid_tombstones (
+  nurdb_uuid TEXT PRIMARY KEY,
+  former_owner_sub TEXT NOT NULL,
+  tombstoned_at TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT 'user_deleted_nurdb_account'
+);
+
+-- Projects owned by an activated NurDB account
+CREATE TABLE IF NOT EXISTS nurdb_projects (
+  owner_sub TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  nurdb_uuid TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (owner_sub, project_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_projects_uuid
+  ON nurdb_projects (nurdb_uuid, updated_at DESC);
+
+-- Apps / Database Vaults (`id` = `<apps_id>-<project_id>-<nurdb_uuid>`)
 CREATE TABLE IF NOT EXISTS vaults (
   id TEXT PRIMARY KEY,
+  apps_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  nurdb_uuid TEXT NOT NULL,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   owner_sub TEXT NOT NULL,
   mode TEXT NOT NULL DEFAULT 'permanent' CHECK (mode IN ('permanent', 'ephemeral')),
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'archived')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'archived', 'suspended')),
   region_label TEXT NOT NULL DEFAULT 'Asia Tenggara',
   parent_vault_id TEXT DEFAULT NULL,
   branch_name TEXT NOT NULL DEFAULT 'main',
@@ -25,8 +63,11 @@ CREATE TABLE IF NOT EXISTS vaults (
   updated_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_vaults_owner_updated
-  ON vaults (owner_sub, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_vaults_owner_project
+  ON vaults (owner_sub, project_id, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_vaults_uuid
+  ON vaults (nurdb_uuid);
 
 CREATE INDEX IF NOT EXISTS idx_vaults_parent
   ON vaults (parent_vault_id);

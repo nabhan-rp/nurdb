@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSessionFromRequest, verifySameOriginCsrf } from '@/lib/server-auth';
 import {
   createVaultRecord,
+  getNurAccountProfile,
+  listProjectsForOwner,
   listVaultSummaries,
   type VaultTemplateId,
 } from '@/lib/nurdb-store';
@@ -12,8 +14,11 @@ export async function GET(req: NextRequest) {
   if (!session) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
-  const vaults = listVaultSummaries(session.sub);
-  return NextResponse.json({ vaults });
+  const projectId = req.nextUrl.searchParams.get('projectId') || undefined;
+  const account = getNurAccountProfile(session.sub);
+  const projects = listProjectsForOwner(session.sub);
+  const vaults = listVaultSummaries(session.sub, projectId);
+  return NextResponse.json({ account, projects, vaults });
 }
 
 export async function POST(req: NextRequest) {
@@ -44,7 +49,8 @@ export async function POST(req: NextRequest) {
   const mode: VaultMode = body.mode === 'ephemeral' ? 'ephemeral' : 'permanent';
 
   const result = createVaultRecord(session.sub, {
-    id: typeof body.id === 'string' ? body.id : '',
+    appsId: typeof body.appsId === 'string' ? body.appsId : '',
+    projectId: typeof body.projectId === 'string' ? body.projectId : '',
     name: typeof body.name === 'string' ? body.name : '',
     description: typeof body.description === 'string' ? body.description : '',
     mode,

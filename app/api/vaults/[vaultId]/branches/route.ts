@@ -22,7 +22,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
   }
 
   const res = createCowBranch(session.sub, vaultId, {
-    branchId: typeof body.branchId === 'string' ? body.branchId : '',
+    branchSuffix: typeof body.branchSuffix === 'string' ? body.branchSuffix : '',
     branchName: typeof body.branchName === 'string' ? body.branchName : '',
     ttlHours: body.ttlHours ? Number(body.ttlHours) : null,
   });

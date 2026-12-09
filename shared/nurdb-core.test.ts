@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  allocateNurdbUuid,
   buildVzAccountsAuthorizeUrl,
+  composeVaultCompositeId,
   computeTtlStatus,
   DEFAULT_DIALECT_RULES,
   executeNurQuery,
@@ -10,7 +12,10 @@ import {
   generatePkcePair,
   mintVaultToken,
   packNurContainer,
+  parseVaultCompositeId,
   translatePolymorphicDialect,
+  validateAppsId,
+  validateProjectId,
   validateSafeWebhookUrl,
   validateVaultId,
   verifyAndUnpackNurContainer,
@@ -21,7 +26,10 @@ import {
 function createSampleVault(): VaultRecord {
   const now = new Date().toISOString();
   return {
-    id: 'toko-kopi-prod',
+    id: 'prod-kedaikopi-a7f9c2d1',
+    appsId: 'prod',
+    projectId: 'kedaikopi',
+    nurdbUuid: 'a7f9c2d1',
     name: 'Toko Kopi Produksi',
     description: 'Database katalog dan pesanan',
     ownerSub: 'vzu_test_owner',
@@ -63,13 +71,80 @@ function createSampleVault(): VaultRecord {
 }
 
 test('validateVaultId enforces subdomain-safe format and blocks reserved slugs', () => {
-  assert.equal(validateVaultId('toko-kopi-prod').valid, true);
-  assert.equal(validateVaultId('app1-tenant-dev').valid, true);
+  assert.equal(validateVaultId('prod-kedaikopi-a7f9c2d1').valid, true);
+  assert.equal(validateVaultId('prod-pr-42-kedaikopi-a7f9c2d1').valid, true);
   assert.equal(validateVaultId('admin').valid, false);
   assert.equal(validateVaultId('admin').errorCode, 'RESERVED');
   assert.equal(validateVaultId('sub.domain').valid, false);
   assert.equal(validateVaultId('bad--hyphen').valid, false);
   assert.equal(validateVaultId('ab').errorCode, 'TOO_SHORT');
+});
+
+test('3-tier composite ID (<apps_id>-<project_id>-<nurdb_uuid>) validates, composes, and parses branch suffixes unambiguously', () => {
+  assert.equal(validateProjectId('kedaikopi').valid, true);
+  assert.equal(validateProjectId('kedai-kopi').valid, false); // project_id must not contain hyphen
+  assert.equal(validateAppsId('prod-pr-42').valid, true);
+
+  const composed = composeVaultCompositeId({
+    appsId: 'prod-pr-42',
+    projectId: 'kedaikopi',
+    nurdbUuid: 'a7f9c2d1',
+  });
+  assert.equal(composed.valid, true);
+  assert.equal(composed.id, 'prod-pr-42-kedaikopi-a7f9c2d1');
+  assert.ok(composed.remainingChars >= 0);
+
+  const parsed = parseVaultCompositeId('prod-pr-42-kedaikopi-a7f9c2d1');
+  assert.ok(parsed);
+  assert.equal(parsed.appsId, 'prod-pr-42');
+  assert.equal(parsed.projectId, 'kedaikopi');
+  assert.equal(parsed.nurdbUuid, 'a7f9c2d1');
+
+  // Enforce DNS 57-char composite limit (so <id>-nurdb.vz.gay <= 63)
+  const tooLong = composeVaultCompositeId({
+    appsId: 'aplikasi-super-panjang-sekali',
+    projectId: 'proyekpanjangbanget1',
+    nurdbUuid: 'a7f9c2d199',
+  });
+  assert.equal(tooLong.valid, false);
+});
+
+test('allocateNurdbUuid starts at 8 chars, never reclaims tombstones, and auto-expands length to 9+ on saturation', () => {
+  const active = new Set<string>(['aaaa1111']);
+  const tombstones = new Set<string>(['dead2222', 'bbbb3333']);
+
+  // Deterministic generator: returns collided/tombstoned 8-char values, then fresh 9-char value
+  const allocated = allocateNurdbUuid({
+    activeUuids: active,
+    tombstonedUuids: tombstones,
+    baseLength: 8,
+    maxAttemptsPerLength: 4,
+    generator: (len) => {
+      if (len === 8) return 'dead2222'; // always tombstoned!
+      if (len === 9) return 'c9f8e7d61';
+      return 'x'.repeat(len);
+    },
+  });
+
+  assert.equal(allocated.length, 9);
+  assert.equal(allocated.uuid, 'c9f8e7d61');
+  assert.equal(tombstones.has(allocated.uuid), false);
+
+  // Also test 8 -> 9 -> 10 scaling
+  const active9 = new Set<string>(['c9f8e7d61']);
+  const scaledTo10 = allocateNurdbUuid({
+    activeUuids: active9,
+    tombstonedUuids: tombstones,
+    baseLength: 8,
+    maxAttemptsPerLength: 2,
+    generator: (len) => {
+      if (len === 8) return 'dead2222';
+      if (len === 9) return 'c9f8e7d61';
+      return 'z10k9m8n7p';
+    },
+  });
+  assert.equal(scaledTo10.length, 10);
+  assert.equal(scaledTo10.uuid, 'z10k9m8n7p');
 });
 
 test('HMAC-SHA256 vault tokens mint, verify, and reject vault mismatch or tampering', async () => {

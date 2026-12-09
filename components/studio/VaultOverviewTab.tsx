@@ -91,20 +91,50 @@ export function VaultOverviewTab({ vault, branchCount }: VaultOverviewTabProps) 
         ))}
       </div>
 
-      {/* Dedicated Vault Endpoints */}
+      {/* Dedicated 3-Tier Database Identity & Endpoints */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-[#232732] dark:bg-[#13161C]">
         <h2 className="font-display text-base font-bold text-slate-950 dark:text-white">
-          {lang === 'id' ? 'Endpoint HTTPS Terisolasi' : 'Isolated HTTPS Endpoints'}
+          {lang === 'id'
+            ? 'Identitas 3-Tingkat & Endpoint HTTPS'
+            : '3-Tier Identity & Isolated HTTPS Endpoints'}
         </h2>
         <p className="mt-1 text-xs text-slate-500 dark:text-[#9CA3AF]">
           {lang === 'id'
-            ? 'Gunakan salah satu rute berikut untuk mengakses vault ini melalui REST API.'
-            : 'Use any of the routes below to query this vault via the Public REST API.'}
+            ? 'Alamat database dibentuk otomatis dari gabungan <apps_id>-<project_id>-<nurdb_uuid>.'
+            : 'Database routes are automatically composed from <apps_id>-<project_id>-<nurdb_uuid>.'}
         </p>
+
+        <div className="mt-4 grid gap-2.5 sm:grid-cols-3">
+          {[
+            { label: 'apps_id', value: vault.appsId, accent: 'text-[#2563EB] dark:text-[#60A5FA]' },
+            {
+              label: 'project_id',
+              value: vault.projectId,
+              accent: 'text-emerald-600 dark:text-emerald-400',
+            },
+            {
+              label: 'nurdb_uuid',
+              value: vault.nurdbUuid,
+              accent: 'text-amber-600 dark:text-amber-400',
+            },
+          ].map((seg) => (
+            <div
+              key={seg.label}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-[#232732] dark:bg-[#0E1117]"
+            >
+              <div className="font-mono text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-[#9CA3AF]">
+                {seg.label}
+              </div>
+              <div className={`mt-0.5 truncate font-mono text-xs font-bold ${seg.accent}`}>
+                {seg.value}
+              </div>
+            </div>
+          ))}
+        </div>
 
         <div className="mt-4 space-y-2.5">
           {[
-            { id: 'primary', label: 'Primary Vault Domain', url: endpoints.tenantHost },
+            { id: 'primary', label: 'Primary Endpoint', url: endpoints.tenantHost },
             { id: 'alias', label: 'vz.gay Alias', url: endpoints.legacySubdomain },
             { id: 'path', label: 'REST v1 Path', url: endpoints.restBase },
           ].map((ep) => (
@@ -130,7 +160,15 @@ export function VaultOverviewTab({ vault, branchCount }: VaultOverviewTabProps) 
                 ) : (
                   <Copy className="h-3.5 w-3.5" />
                 )}
-                <span>{copiedKey === ep.id ? (lang === 'id' ? 'Disalin' : 'Copied') : lang === 'id' ? 'Salin' : 'Copy'}</span>
+                <span>
+                  {copiedKey === ep.id
+                    ? lang === 'id'
+                      ? 'Disalin'
+                      : 'Copied'
+                    : lang === 'id'
+                    ? 'Salin'
+                    : 'Copy'}
+                </span>
               </button>
             </div>
           ))}

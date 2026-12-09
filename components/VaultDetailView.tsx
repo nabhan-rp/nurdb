@@ -8,15 +8,24 @@ import {
   Clock,
   FileArchive,
   FileCode2,
+  FolderKanban,
   GitBranch,
   KeyRound,
   LayoutDashboard,
   Network,
+  PauseCircle,
+  PlayCircle,
   Table2,
   Terminal,
   Webhook,
 } from 'lucide-react';
-import { computeTtlStatus, type VaultRecord, type VaultSummary } from '@/shared/nurdb-core';
+import {
+  computeTtlStatus,
+  type NurAccountProfile,
+  type NurProjectSummary,
+  type VaultRecord,
+  type VaultSummary,
+} from '@/shared/nurdb-core';
 import { useApp } from './AppProviders';
 import { ConsoleShell } from './ConsoleShell';
 import { VaultOverviewTab } from './studio/VaultOverviewTab';
@@ -43,15 +52,18 @@ type StudioTabId =
 
 export function VaultDetailView({ vaultId }: { vaultId: string }) {
   const { lang, user, sessionLoading, signInWorkspace } = useApp();
+  const [account, setAccount] = useState<NurAccountProfile | null>(null);
+  const [projects, setProjects] = useState<NurProjectSummary[]>([]);
   const [vault, setVault] = useState<VaultRecord | null>(null);
   const [branches, setBranches] = useState<VaultSummary[]>([]);
   const [allVaults, setAllVaults] = useState<VaultSummary[]>([]);
   const [activeTab, setActiveTab] = useState<StudioTabId>('grids');
   const [loading, setLoading] = useState(true);
+  const [resuming, setResuming] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const loadData = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setLoading(true);
     setErrorMsg(null);
     try {
       const [vaultRes, listRes] = await Promise.all([
@@ -66,27 +78,35 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
       ]);
 
       if (listRes.ok) {
-        const listData = (await listRes.json()) as { vaults?: VaultSummary[] };
+        const listData = (await listRes.json()) as {
+          account?: NurAccountProfile;
+          projects?: NurProjectSummary[];
+          vaults?: VaultSummary[];
+        };
+        if (listData.account) setAccount(listData.account);
+        setProjects(listData.projects || []);
         setAllVaults(listData.vaults || []);
       }
 
       if (!vaultRes.ok) {
         const errData = (await vaultRes.json()) as { error?: string };
-        setErrorMsg(errData.error || 'Vault tidak ditemukan.');
+        setErrorMsg(errData.error || 'Database tidak ditemukan.');
         setVault(null);
         return;
       }
 
       const data = (await vaultRes.json()) as {
+        account?: NurAccountProfile;
         vault?: VaultRecord;
         branches?: VaultSummary[];
       };
+      if (data.account) setAccount(data.account);
       setVault(data.vault || null);
       setBranches(data.branches || []);
     } catch {
-      setErrorMsg('Gagal memuat data vault.');
+      setErrorMsg('Gagal memuat data database.');
     } finally {
-      setLoading(false);
+      if (!opts?.silent) setLoading(false);
     }
   }, [vaultId]);
 
@@ -117,25 +137,33 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
         if (cancelled) return;
 
         if (listRes.ok) {
-          const listData = (await listRes.json()) as { vaults?: VaultSummary[] };
+          const listData = (await listRes.json()) as {
+            account?: NurAccountProfile;
+            projects?: NurProjectSummary[];
+            vaults?: VaultSummary[];
+          };
+          if (listData.account) setAccount(listData.account);
+          setProjects(listData.projects || []);
           setAllVaults(listData.vaults || []);
         }
 
         if (!vaultRes.ok) {
           const errData = (await vaultRes.json()) as { error?: string };
-          setErrorMsg(errData.error || 'Vault tidak ditemukan.');
+          setErrorMsg(errData.error || 'Database tidak ditemukan.');
           setVault(null);
           return;
         }
 
         const data = (await vaultRes.json()) as {
+          account?: NurAccountProfile;
           vault?: VaultRecord;
           branches?: VaultSummary[];
         };
+        if (data.account) setAccount(data.account);
         setVault(data.vault || null);
         setBranches(data.branches || []);
       } catch {
-        if (!cancelled) setErrorMsg('Gagal memuat data vault.');
+        if (!cancelled) setErrorMsg('Gagal memuat data database.');
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -144,6 +172,26 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
       cancelled = true;
     };
   }, [user, sessionLoading, vaultId]);
+
+  const handleResumeService = async () => {
+    setResuming(true);
+    try {
+      const res = await fetch('/api/account', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'content-type': 'application/json',
+          'x-requested-with': 'nurdb-console',
+        },
+        body: JSON.stringify({ action: 'reactivate' }),
+      });
+      if (res.ok) {
+        await loadData({ silent: true });
+      }
+    } finally {
+      setResuming(false);
+    }
+  };
 
   const tabs: {
     id: StudioTabId;
@@ -164,7 +212,7 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
 
   if (sessionLoading || loading) {
     return (
-      <ConsoleShell vaults={allVaults} activeVaultId={vaultId}>
+      <ConsoleShell account={account} projects={projects} vaults={allVaults} activeVaultId={vaultId}>
         <div className="flex min-h-[55vh] items-center justify-center text-sm text-slate-500 dark:text-[#9CA3AF]">
           {lang === 'id' ? 'Memuat NURDB Studio...' : 'Loading NURDB Studio...'}
         </div>
@@ -181,8 +229,8 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
           </h1>
           <p className="mt-2 text-xs text-slate-600 dark:text-[#9CA3AF]">
             {lang === 'id'
-              ? 'Masuk terlebih dahulu untuk membuka NURDB Studio pada vault ini.'
-              : 'Sign in to inspect and manage this vault inside NURDB Studio.'}
+              ? 'Masuk terlebih dahulu untuk membuka NURDB Studio pada database ini.'
+              : 'Sign in to inspect and manage this database inside NURDB Studio.'}
           </p>
           <div className="mt-5 flex flex-col gap-2">
             <a
@@ -206,17 +254,17 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
 
   if (errorMsg || !vault) {
     return (
-      <ConsoleShell vaults={allVaults}>
+      <ConsoleShell account={account} projects={projects} vaults={allVaults}>
         <div className="rounded-xl border border-slate-200 bg-white p-8 text-center dark:border-[#232732] dark:bg-[#13161C]">
           <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
-            {errorMsg || 'Vault tidak ditemukan.'}
+            {errorMsg || 'Database tidak ditemukan.'}
           </p>
           <Link
             href="/console"
             className="mt-4 inline-flex items-center gap-1.5 text-xs font-semibold text-[#2563EB] hover:underline dark:text-[#60A5FA]"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            <span>{lang === 'id' ? 'Kembali ke Daftar Vault' : 'Back to Vaults'}</span>
+            <span>{lang === 'id' ? 'Kembali ke Konsol' : 'Back to Console'}</span>
           </Link>
         </div>
       </ConsoleShell>
@@ -224,20 +272,65 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
   }
 
   const ttl = computeTtlStatus(vault.expiresAt);
+  const isSuspended = account?.status === 'suspended' || vault.status === 'suspended';
 
   return (
-    <ConsoleShell vaults={allVaults} activeVaultId={vault.id}>
-      {/* Breadcrumb & Vault Header */}
+    <ConsoleShell
+      account={account}
+      projects={projects}
+      activeProjectId={vault.projectId}
+      vaults={allVaults}
+      activeVaultId={vault.id}
+    >
+      {/* Suspended Hold Banner inside Studio */}
+      {isSuspended && (
+        <div className="mb-5 flex flex-col justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 sm:flex-row sm:items-center dark:border-amber-800/70 dark:bg-amber-950/30">
+          <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+            <PauseCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              {lang === 'id'
+                ? 'Layanan NurDB sedang dinonaktifkan sementara (Hold). Data tetap aman dan tersimpan, namun kueri serta perubahan dijeda.'
+                : 'NurDB service is on hold. Your stored data is completely safe, while queries and mutations are paused.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={resuming}
+            onClick={() => void handleResumeService()}
+            className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+          >
+            <PlayCircle className="h-3.5 w-3.5" />
+            <span>
+              {resuming
+                ? lang === 'id'
+                  ? 'Mengaktifkan...'
+                  : 'Resuming...'
+                : lang === 'id'
+                ? 'Aktifkan Kembali'
+                : 'Resume Service'}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {/* Breadcrumb & Database Header */}
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <Link
-              href="/console"
-              className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-[#9CA3AF] dark:hover:text-white"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              <span>{lang === 'id' ? 'Daftar Vault' : 'All Vaults'}</span>
-            </Link>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-[#9CA3AF]">
+              <Link
+                href={`/console?project=${encodeURIComponent(vault.projectId)}`}
+                className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <FolderKanban className="h-3.5 w-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
+                <span className="font-mono">{vault.projectId}</span>
+              </Link>
+              <span>/</span>
+              <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                {vault.appsId}
+              </span>
+            </div>
             <div className="mt-1 flex flex-wrap items-baseline gap-2.5">
               <h1 className="font-display text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
                 {vault.name}
@@ -248,7 +341,7 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 font-mono text-xs">
+          <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
             <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-slate-700 dark:border-[#232732] dark:bg-[#13161C] dark:text-slate-200">
               <GitBranch className="h-3.5 w-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
               <span>{vault.branchName}</span>
@@ -298,7 +391,11 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
         {activeTab === 'canvas' && <CanvasTab vault={vault} />}
         {activeTab === 'flows' && <FlowsTab vault={vault} onVaultUpdated={setVault} />}
         {activeTab === 'branches' && (
-          <BranchesTab vault={vault} branches={branches} onBranchCreated={loadData} />
+          <BranchesTab
+            vault={vault}
+            branches={branches}
+            onBranchCreated={() => loadData({ silent: true })}
+          />
         )}
         {activeTab === 'tokens' && <TokensTab vault={vault} onVaultUpdated={setVault} />}
         {activeTab === 'portable' && <PortableTab vault={vault} onVaultUpdated={setVault} />}

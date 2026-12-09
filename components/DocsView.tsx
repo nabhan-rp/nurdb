@@ -11,11 +11,16 @@ type SnippetLang = 'curl' | 'js' | 'python';
 
 export function DocsView() {
   const { lang } = useApp();
-  const [vaultId, setVaultId] = useState('kedaikopi-prod');
+  const [appsId, setAppsId] = useState('prod');
+  const [projectId, setProjectId] = useState('kedaikopi');
+  const [nurdbUuid, setNurdbUuid] = useState('a7f9c2d1');
   const [codeLang, setCodeLang] = useState<SnippetLang>('curl');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const safeVaultId = vaultId.trim().toLowerCase().replace(/[^a-z0-9-]/g, '') || 'kedaikopi-prod';
+  const safeApps = appsId.trim().toLowerCase().replace(/[^a-z0-9-]/g, '') || 'prod';
+  const safeProject = projectId.trim().toLowerCase().replace(/[^a-z0-9]/g, '') || 'kedaikopi';
+  const safeUuid = nurdbUuid.trim().toLowerCase().replace(/[^a-z0-9]/g, '') || 'a7f9c2d1';
+  const safeVaultId = `${safeApps}-${safeProject}-${safeUuid}`;
 
   const copyText = (id: string, text: string) => {
     void navigator.clipboard?.writeText(text);
@@ -66,9 +71,12 @@ print(resp.json()["rows"])`,
 
   const endpoints = [
     {
-      label: lang === 'id' ? 'Domain Vault Utama' : 'Primary Vault Endpoint',
+      label: lang === 'id' ? 'Endpoint Utama (<apps_id>-<project_id>-<nurdb_uuid>)' : 'Primary Endpoint (<apps_id>-<project_id>-<nurdb_uuid>)',
       url: `https://${safeVaultId}.nurdb.tech/query`,
-      note: lang === 'id' ? 'Subdomain khusus per vault untuk latensi rendah.' : 'Dedicated per-vault subdomain for low latency.',
+      note:
+        lang === 'id'
+          ? 'Subdomain khusus per aplikasi & proyek di bawah identitas publik nurdb_uuid.'
+          : 'Dedicated per-app subdomain scoped by project_id and your public nurdb_uuid.',
     },
     {
       label: lang === 'id' ? 'Alias Ekosistem vz.gay' : 'vz.gay Ecosystem Alias',
@@ -87,7 +95,7 @@ print(resp.json()["rows"])`,
       <SiteHeader />
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-12 sm:px-6 lg:px-8">
-        <div className="flex flex-col justify-between gap-6 border-b border-slate-200 pb-8 md:flex-row md:items-end dark:border-[#232732]">
+        <div className="flex flex-col justify-between gap-6 border-b border-slate-200 pb-8 lg:flex-row lg:items-end dark:border-[#232732]">
           <div className="max-w-2xl space-y-2">
             <p className="font-mono text-xs font-semibold tracking-wider text-[#2563EB] uppercase dark:text-[#60A5FA]">
               NurDB Public REST API · v1
@@ -97,26 +105,60 @@ print(resp.json()["rows"])`,
             </h1>
             <p className="text-sm leading-relaxed text-slate-600 sm:text-base dark:text-[#9CA3AF]">
               {lang === 'id'
-                ? 'Kirim kueri SQL dan dokumen JSON langsung ke endpoint vault Anda menggunakan header Authorization Bearer tanpa perlu instalasi driver khusus.'
-                : 'Execute SQL and JSON document queries directly against your vault HTTPS endpoint using Bearer token authentication with zero driver overhead.'}
+                ? 'Kirim kueri SQL dan dokumen JSON langsung ke endpoint <apps_id>-<project_id>-<nurdb_uuid>.nurdb.tech menggunakan header Authorization Bearer.'
+                : 'Execute SQL and JSON document queries directly against <apps_id>-<project_id>-<nurdb_uuid>.nurdb.tech using Bearer token authentication.'}
             </p>
           </div>
 
-          <div className="w-full max-w-xs space-y-1.5">
-            <label
-              htmlFor="docs-vault-id"
-              className="block text-xs font-semibold text-slate-600 dark:text-[#9CA3AF]"
-            >
-              {lang === 'id' ? 'Pratinjau ID Vault pada contoh:' : 'Preview Vault ID in snippets:'}
-            </label>
-            <input
-              id="docs-vault-id"
-              type="text"
-              value={vaultId}
-              onChange={(e) => setVaultId(e.target.value)}
-              placeholder="kedaikopi-prod"
-              className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm text-slate-900 outline-none focus:border-[#2563EB] dark:border-[#2A303E] dark:bg-[#13161C] dark:text-white"
-            />
+          <div className="grid w-full gap-2 sm:grid-cols-3 lg:max-w-md">
+            <div>
+              <label
+                htmlFor="docs-apps-id"
+                className="block font-mono text-[11px] font-semibold text-slate-600 dark:text-[#9CA3AF]"
+              >
+                apps_id
+              </label>
+              <input
+                id="docs-apps-id"
+                type="text"
+                value={appsId}
+                onChange={(e) => setAppsId(e.target.value)}
+                placeholder="prod"
+                className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-xs text-slate-900 outline-none focus:border-[#2563EB] dark:border-[#2A303E] dark:bg-[#13161C] dark:text-white"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="docs-project-id"
+                className="block font-mono text-[11px] font-semibold text-slate-600 dark:text-[#9CA3AF]"
+              >
+                project_id
+              </label>
+              <input
+                id="docs-project-id"
+                type="text"
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+                placeholder="kedaikopi"
+                className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-xs text-slate-900 outline-none focus:border-[#2563EB] dark:border-[#2A303E] dark:bg-[#13161C] dark:text-white"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="docs-nurdb-uuid"
+                className="block font-mono text-[11px] font-semibold text-slate-600 dark:text-[#9CA3AF]"
+              >
+                nurdb_uuid
+              </label>
+              <input
+                id="docs-nurdb-uuid"
+                type="text"
+                value={nurdbUuid}
+                onChange={(e) => setNurdbUuid(e.target.value)}
+                placeholder="a7f9c2d1"
+                className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-xs text-slate-900 outline-none focus:border-[#2563EB] dark:border-[#2A303E] dark:bg-[#13161C] dark:text-white"
+              />
+            </div>
           </div>
         </div>
 

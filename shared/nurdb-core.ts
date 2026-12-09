@@ -5,10 +5,36 @@
  */
 
 export type VaultMode = 'permanent' | 'ephemeral';
-export type VaultStatus = 'active' | 'expired' | 'archived';
+export type VaultStatus = 'active' | 'expired' | 'archived' | 'suspended';
+export type NurAccountStatus = 'not_activated' | 'active' | 'suspended';
 export type TokenRole = 'secret' | 'publishable';
 export type ColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BOOLEAN' | 'JSON' | 'TIMESTAMP';
 export type FlowEvent = 'ON_INSERT' | 'ON_UPDATE' | 'ON_DELETE' | 'ON_TTL_EXPIRE';
+
+export interface NurAccountProfile {
+  ownerSub: string;
+  status: NurAccountStatus;
+  nurdbUuid: string | null;
+  activatedAt: string | null;
+  suspendedAt: string | null;
+  deletedCount: number;
+}
+
+export interface NurProject {
+  projectId: string;
+  name: string;
+  description: string;
+  ownerSub: string;
+  nurdbUuid: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NurProjectSummary extends NurProject {
+  appCount: number;
+  rowCount: number;
+  storageBytes: number;
+}
 
 export interface TableColumn {
   name: string;
@@ -75,6 +101,9 @@ export interface VaultDialectRule {
 
 export interface VaultRecord {
   id: string;
+  appsId: string;
+  projectId: string;
+  nurdbUuid: string;
   name: string;
   description: string;
   ownerSub: string;
@@ -103,6 +132,9 @@ export interface VaultRecord {
 
 export interface VaultSummary {
   id: string;
+  appsId: string;
+  projectId: string;
+  nurdbUuid: string;
   name: string;
   description: string;
   mode: VaultMode;
@@ -206,6 +238,9 @@ export const DEFAULT_DIALECT_RULES: VaultDialectRule[] = [
   { alias: 'BATAS', standard: 'LIMIT' },
 ];
 
+export const MAX_COMPOSITE_VAULT_ID_LEN = 57; // Keeps both <id>.nurdb.tech and <id>-nurdb.vz.gay <= 63 DNS label chars
+const NURDB_UUID_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+
 export function validateVaultId(raw: string): {
   valid: boolean;
   normalized: string;
@@ -218,7 +253,7 @@ export function validateVaultId(raw: string): {
   if (normalized.length < 3) {
     return { valid: false, normalized, errorCode: 'TOO_SHORT' };
   }
-  if (normalized.length > 48) {
+  if (normalized.length > MAX_COMPOSITE_VAULT_ID_LEN) {
     return { valid: false, normalized, errorCode: 'TOO_LONG' };
   }
   // 1st-level subdomain safe: lowercase alphanumeric and single hyphens only (no dots)
@@ -229,6 +264,243 @@ export function validateVaultId(raw: string): {
     return { valid: false, normalized, errorCode: 'RESERVED' };
   }
   return { valid: true, normalized };
+}
+
+export function validateNurdbUuid(raw: string): {
+  valid: boolean;
+  normalized: string;
+  errorCode?: 'EMPTY' | 'INVALID_FORMAT';
+} {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return { valid: false, normalized: '', errorCode: 'EMPTY' };
+  // Compact public lowercase alphanumeric identifier (starts at 8 chars, auto-scales 9, 10... up to 16)
+  if (!/^[a-z0-9]{8,16}$/.test(normalized)) {
+    return { valid: false, normalized, errorCode: 'INVALID_FORMAT' };
+  }
+  return { valid: true, normalized };
+}
+
+export function validateProjectId(raw: string): {
+  valid: boolean;
+  normalized: string;
+  errorCode?: 'EMPTY' | 'TOO_SHORT' | 'TOO_LONG' | 'INVALID_FORMAT' | 'RESERVED';
+} {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return { valid: false, normalized: '', errorCode: 'EMPTY' };
+  if (normalized.length < 2) return { valid: false, normalized, errorCode: 'TOO_SHORT' };
+  if (normalized.length > 20) return { valid: false, normalized, errorCode: 'TOO_LONG' };
+  // Alphanumeric only (no hyphen) so <apps_id>-<project_id>-<nurdb_uuid> parses unambiguously from right
+  if (!/^[a-z][a-z0-9]{1,19}$/.test(normalized)) {
+    return { valid: false, normalized, errorCode: 'INVALID_FORMAT' };
+  }
+  if (RESERVED_VAULT_SLUGS.has(normalized)) {
+    return { valid: false, normalized, errorCode: 'RESERVED' };
+  }
+  return { valid: true, normalized };
+}
+
+export function validateAppsId(raw: string): {
+  valid: boolean;
+  normalized: string;
+  errorCode?: 'EMPTY' | 'TOO_SHORT' | 'TOO_LONG' | 'INVALID_FORMAT' | 'RESERVED';
+} {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return { valid: false, normalized: '', errorCode: 'EMPTY' };
+  if (normalized.length < 2) return { valid: false, normalized, errorCode: 'TOO_SHORT' };
+  if (normalized.length > 28) return { valid: false, normalized, errorCode: 'TOO_LONG' };
+  if (!/^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9]))*[a-z0-9]$/.test(normalized)) {
+    return { valid: false, normalized, errorCode: 'INVALID_FORMAT' };
+  }
+  if (RESERVED_VAULT_SLUGS.has(normalized)) {
+    return { valid: false, normalized, errorCode: 'RESERVED' };
+  }
+  return { valid: true, normalized };
+}
+
+export function validateBranchSuffix(raw: string): {
+  valid: boolean;
+  normalized: string;
+  errorCode?: 'EMPTY' | 'INVALID_FORMAT' | 'TOO_LONG';
+} {
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+  if (!normalized) return { valid: false, normalized: '', errorCode: 'EMPTY' };
+  if (normalized.length > 16) return { valid: false, normalized, errorCode: 'TOO_LONG' };
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(normalized)) {
+    return { valid: false, normalized, errorCode: 'INVALID_FORMAT' };
+  }
+  return { valid: true, normalized };
+}
+
+export function composeVaultCompositeId(parts: {
+  appsId: string;
+  projectId: string;
+  nurdbUuid: string;
+}): {
+  valid: boolean;
+  id: string;
+  appsId: string;
+  projectId: string;
+  nurdbUuid: string;
+  remainingChars: number;
+  errorCode?:
+    | 'INVALID_APPS_ID'
+    | 'INVALID_PROJECT_ID'
+    | 'INVALID_UUID'
+    | 'COMPOSITE_TOO_LONG'
+    | 'INVALID_COMPOSITE';
+} {
+  const appCheck = validateAppsId(parts.appsId);
+  const projCheck = validateProjectId(parts.projectId);
+  const uuidCheck = validateNurdbUuid(parts.nurdbUuid);
+
+  const rawId = `${appCheck.normalized}-${projCheck.normalized}-${uuidCheck.normalized}`;
+  const remainingChars = MAX_COMPOSITE_VAULT_ID_LEN - rawId.length;
+
+  if (!appCheck.valid) {
+    return {
+      valid: false,
+      id: rawId,
+      appsId: appCheck.normalized,
+      projectId: projCheck.normalized,
+      nurdbUuid: uuidCheck.normalized,
+      remainingChars,
+      errorCode: 'INVALID_APPS_ID',
+    };
+  }
+  if (!projCheck.valid) {
+    return {
+      valid: false,
+      id: rawId,
+      appsId: appCheck.normalized,
+      projectId: projCheck.normalized,
+      nurdbUuid: uuidCheck.normalized,
+      remainingChars,
+      errorCode: 'INVALID_PROJECT_ID',
+    };
+  }
+  if (!uuidCheck.valid) {
+    return {
+      valid: false,
+      id: rawId,
+      appsId: appCheck.normalized,
+      projectId: projCheck.normalized,
+      nurdbUuid: uuidCheck.normalized,
+      remainingChars,
+      errorCode: 'INVALID_UUID',
+    };
+  }
+  if (rawId.length > MAX_COMPOSITE_VAULT_ID_LEN) {
+    return {
+      valid: false,
+      id: rawId,
+      appsId: appCheck.normalized,
+      projectId: projCheck.normalized,
+      nurdbUuid: uuidCheck.normalized,
+      remainingChars,
+      errorCode: 'COMPOSITE_TOO_LONG',
+    };
+  }
+  const fullCheck = validateVaultId(rawId);
+  if (!fullCheck.valid) {
+    return {
+      valid: false,
+      id: rawId,
+      appsId: appCheck.normalized,
+      projectId: projCheck.normalized,
+      nurdbUuid: uuidCheck.normalized,
+      remainingChars,
+      errorCode: 'INVALID_COMPOSITE',
+    };
+  }
+
+  return {
+    valid: true,
+    id: fullCheck.normalized,
+    appsId: appCheck.normalized,
+    projectId: projCheck.normalized,
+    nurdbUuid: uuidCheck.normalized,
+    remainingChars,
+  };
+}
+
+export function parseVaultCompositeId(rawComposite: string): {
+  valid: boolean;
+  id: string;
+  appsId: string;
+  projectId: string;
+  nurdbUuid: string;
+} | null {
+  const normalized = rawComposite.trim().toLowerCase();
+  const lastDash = normalized.lastIndexOf('-');
+  if (lastDash <= 0) return null;
+  const nurdbUuid = normalized.slice(lastDash + 1);
+  const beforeUuid = normalized.slice(0, lastDash);
+  const secondLastDash = beforeUuid.lastIndexOf('-');
+  if (secondLastDash <= 0) return null;
+  const projectId = beforeUuid.slice(secondLastDash + 1);
+  const appsId = beforeUuid.slice(0, secondLastDash);
+
+  const check = composeVaultCompositeId({ appsId, projectId, nurdbUuid });
+  if (!check.valid) return null;
+  return {
+    valid: true,
+    id: check.id,
+    appsId: check.appsId,
+    projectId: check.projectId,
+    nurdbUuid: check.nurdbUuid,
+  };
+}
+
+export function generateCompactUuidCandidate(length = 8): string {
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += NURDB_UUID_ALPHABET[bytes[i] % NURDB_UUID_ALPHABET.length];
+  }
+  return out;
+}
+
+export interface NurdbUuidAllocationOptions {
+  activeUuids: ReadonlySet<string>;
+  tombstonedUuids: ReadonlySet<string>;
+  baseLength?: number;
+  maxLength?: number;
+  maxAttemptsPerLength?: number;
+  generator?: (length: number) => string;
+}
+
+/**
+ * Allocates a unique public `nurdb_uuid` starting at `baseLength` (default 8 chars).
+ * - Never reclaims any UUID present in `activeUuids` or `tombstonedUuids`.
+ * - Automatically expands length (8 -> 9 -> 10 ... up to `maxLength`) if collisions occur.
+ */
+export function allocateNurdbUuid(options: NurdbUuidAllocationOptions): {
+  uuid: string;
+  length: number;
+} {
+  const baseLength = Math.max(8, options.baseLength ?? 8);
+  const maxLength = Math.max(baseLength, Math.min(16, options.maxLength ?? 16));
+  const maxAttemptsPerLength = Math.max(1, options.maxAttemptsPerLength ?? 16);
+  const generator = options.generator ?? generateCompactUuidCandidate;
+
+  for (let len = baseLength; len <= maxLength; len += 1) {
+    for (let attempt = 0; attempt < maxAttemptsPerLength; attempt += 1) {
+      const candidate = generator(len).trim().toLowerCase();
+      if (!/^[a-z0-9]{8,16}$/.test(candidate)) continue;
+      if (candidate.length !== len) continue;
+      if (options.activeUuids.has(candidate)) continue;
+      if (options.tombstonedUuids.has(candidate)) continue;
+      return { uuid: candidate, length: len };
+    }
+  }
+
+  throw new Error('Gagal mengalokasikan nurdb_uuid unik.');
 }
 
 export function validateSqlIdentifier(name: string): boolean {

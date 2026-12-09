@@ -2,14 +2,17 @@
  * vznurdb-engine — Pure Cloudflare Worker Data Plane Router (`*.nurdb.tech` & `*-nurdb.vz.gay`).
  *
  * Security & Anti-Ghost-Vault Guarantees:
- * - Validates vault slug format & blocks reserved subdomains before touching Durable Objects.
+ * - Parses 3-tier composite hostname `<apps_id>-<project_id>-<nurdb_uuid>.nurdb.tech`.
+ * - Enforces KV tombstone (`tombstone:<nurdb_uuid>`) and suspension hold (`hold:<nurdb_uuid>`)
+ *   BEFORE touching `NurVaultDO` — held accounts block queries with HTTP 423 while preserving
+ *   100% of Durable Object SQLite data untouched.
  * - Verifies stateless HMAC-SHA256 Bearer tokens (`nur_sec_...` / `nur_pub_...`) in memory
  *   (<0.1ms) and checks KV revocation list before routing to `NurVaultDO`.
- * - Zero React/Next.js overhead on the Data Plane.
  */
 
 import {
   constantTimeEqual,
+  parseVaultCompositeId,
   validateVaultId,
   verifyVaultToken,
 } from '../../shared/nurdb-core';
@@ -21,19 +24,19 @@ function extractVaultIdFromRequest(request: Request): { vaultId: string | null; 
   const url = new URL(request.url);
   const host = url.hostname.toLowerCase();
 
-  // Pattern 1: <vault-id>.nurdb.tech
+  // Pattern 1: <apps_id>-<project_id>-<nurdb_uuid>.nurdb.tech
   if (host.endsWith('.nurdb.tech')) {
     const sub = host.slice(0, -'.nurdb.tech'.length);
     return { vaultId: sub, rewrittenPath: url.pathname };
   }
 
-  // Pattern 2: <vault-id>-nurdb.vz.gay
+  // Pattern 2: <apps_id>-<project_id>-<nurdb_uuid>-nurdb.vz.gay
   if (host.endsWith('-nurdb.vz.gay')) {
     const sub = host.slice(0, -'-nurdb.vz.gay'.length);
     return { vaultId: sub, rewrittenPath: url.pathname };
   }
 
-  // Pattern 3: Service Binding / path-based /v1/<vault-id>/...
+  // Pattern 3: Service Binding / path-based /v1/<apps_id>-<project_id>-<nurdb_uuid>/...
   const pathMatch = url.pathname.match(/^\/v1\/([a-z0-9-]+)(\/.*)?$/i);
   if (pathMatch) {
     return {
@@ -81,6 +84,8 @@ const worker = {
       );
     }
 
+    const parsedComposite = parseVaultCompositeId(check.normalized);
+
     // Check internal Control Plane RPC authorization first
     const internalSecret = request.headers.get('X-NurDB-Internal-Secret');
     let isInternal = false;
@@ -92,6 +97,30 @@ const worker = {
       if (constantTimeEqual(a, b)) {
         isInternal = true;
         tokenRole = 'secret';
+      }
+    }
+
+    // Check account-level tombstone & hold state in KV before waking Durable Object
+    if (parsedComposite && env.NURDB_TOKEN_KV) {
+      const tombstoned = await env.NURDB_TOKEN_KV.get(`tombstone:${parsedComposite.nurdbUuid}`);
+      if (tombstoned) {
+        return Response.json(
+          { ok: false, code: 'ACCOUNT_DELETED', error: 'Identitas layanan NurDB ini sudah dihapus permanen.' },
+          { status: 410, headers: cors }
+        );
+      }
+      if (!isInternal) {
+        const held = await env.NURDB_TOKEN_KV.get(`hold:${parsedComposite.nurdbUuid}`);
+        if (held) {
+          return Response.json(
+            {
+              ok: false,
+              code: 'SERVICE_SUSPENDED',
+              error: 'Layanan NurDB untuk akun ini sedang dinonaktifkan sementara. Data tetap tersimpan aman.',
+            },
+            { status: 423, headers: cors }
+          );
+        }
       }
     }
 
