@@ -1,0 +1,1197 @@
+/**
+ * NurDB Core — Runtime-agnostic pure logic shared between Next.js Control Plane
+ * (`nurdb.vz.gay`) and Cloudflare Workers Data Plane (`*.nurdb.tech`).
+ * Uses exclusively Web Standard APIs (`crypto.subtle`, `TextEncoder`, `URL`).
+ */
+
+export type VaultMode = 'permanent' | 'ephemeral';
+export type VaultStatus = 'active' | 'expired' | 'archived';
+export type TokenRole = 'secret' | 'publishable';
+export type ColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BOOLEAN' | 'JSON' | 'TIMESTAMP';
+export type FlowEvent = 'ON_INSERT' | 'ON_UPDATE' | 'ON_DELETE' | 'ON_TTL_EXPIRE';
+
+export interface TableColumn {
+  name: string;
+  type: ColumnType;
+  primaryKey?: boolean;
+  nullable?: boolean;
+  unique?: boolean;
+  defaultValue?: string;
+}
+
+export interface TablePolicy {
+  publicRead: boolean;
+  publicWrite: boolean;
+  maxRowsPerQuery: number;
+}
+
+export interface VaultTable {
+  name: string;
+  description: string;
+  columns: TableColumn[];
+  rows: Record<string, unknown>[];
+  policy: TablePolicy;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VaultRelation {
+  id: string;
+  sourceTable: string;
+  sourceColumn: string;
+  targetTable: string;
+  targetColumn: string;
+  cardinality: '1:N' | '1:1' | 'N:M';
+  onDelete: 'CASCADE' | 'SET NULL' | 'RESTRICT';
+}
+
+export interface VaultFlow {
+  id: string;
+  name: string;
+  tableName: string;
+  event: FlowEvent;
+  actionType: 'webhook' | 'audit_log';
+  webhookUrl?: string;
+  enabled: boolean;
+  lastTriggeredAt: string | null;
+  runCount: number;
+}
+
+export interface VaultTokenRecord {
+  id: string;
+  label: string;
+  role: TokenRole;
+  prefix: string;
+  createdAt: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  lastUsedAt: string | null;
+}
+
+export interface VaultDialectRule {
+  alias: string;
+  standard: 'SELECT' | 'FROM' | 'WHERE' | 'INSERT INTO' | 'VALUES' | 'ORDER BY' | 'LIMIT';
+}
+
+export interface VaultRecord {
+  id: string;
+  name: string;
+  description: string;
+  ownerSub: string;
+  mode: VaultMode;
+  status: VaultStatus;
+  regionLabel: string;
+  parentVaultId: string | null;
+  branchName: string;
+  cowForkMs: number | null;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  metrics: {
+    rowsRead: number;
+    rowsWritten: number;
+    queriesRun: number;
+    storageBytes: number;
+  };
+  tables: VaultTable[];
+  relations: VaultRelation[];
+  flows: VaultFlow[];
+  tokens: VaultTokenRecord[];
+  dialectEnabled: boolean;
+  dialectRules: VaultDialectRule[];
+}
+
+export interface VaultSummary {
+  id: string;
+  name: string;
+  description: string;
+  mode: VaultMode;
+  status: VaultStatus;
+  regionLabel: string;
+  parentVaultId: string | null;
+  branchName: string;
+  cowForkMs: number | null;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  tableCount: number;
+  rowCount: number;
+  branchCount: number;
+  activeTokenCount: number;
+  metrics: VaultRecord['metrics'];
+}
+
+export interface NurContainerBundle {
+  format: 'nurdb.vault/v1';
+  exportedAt: string;
+  checksum: string;
+  payload: {
+    id: string;
+    name: string;
+    description: string;
+    mode: VaultMode;
+    branchName: string;
+    dialectEnabled: boolean;
+    dialectRules: VaultDialectRule[];
+    tables: VaultTable[];
+    relations: VaultRelation[];
+    flows: VaultFlow[];
+  };
+}
+
+export interface QueryExecutionResult {
+  ok: true;
+  statementType: 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE' | 'CREATE' | 'SHOW';
+  translatedSql: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  affectedRows: number;
+  durationMs: number;
+  mutated: boolean;
+}
+
+export interface QueryExecutionError {
+  ok: false;
+  error: string;
+  code: 'EMPTY_QUERY' | 'FORBIDDEN_SQL' | 'SYNTAX_ERROR' | 'TABLE_NOT_FOUND' | 'POLICY_DENIED';
+}
+
+export const RESERVED_VAULT_SLUGS = new Set([
+  'www',
+  'api',
+  'v1',
+  'v2',
+  'docs',
+  'console',
+  'studio',
+  'admin',
+  'administrator',
+  'auth',
+  'accounts',
+  'myaccount',
+  'login',
+  'logout',
+  'oauth',
+  'root',
+  'system',
+  'status',
+  'uptime',
+  'health',
+  'nurdb',
+  'cloud',
+  'mail',
+  'support',
+  'billing',
+  'pay',
+  'static',
+  'cdn',
+  'assets',
+  'preview',
+  'internal',
+  'vz',
+  'vzgay',
+  'galbay',
+]);
+
+export const DEFAULT_DIALECT_RULES: VaultDialectRule[] = [
+  { alias: 'FETCH', standard: 'SELECT' },
+  { alias: 'IN_VAULT', standard: 'FROM' },
+  { alias: 'MATCHING', standard: 'WHERE' },
+  { alias: 'SORT_BY', standard: 'ORDER BY' },
+  { alias: 'CAP', standard: 'LIMIT' },
+  { alias: 'AMBIL', standard: 'SELECT' },
+  { alias: 'DARI', standard: 'FROM' },
+  { alias: 'DIMANA', standard: 'WHERE' },
+  { alias: 'URUTKAN', standard: 'ORDER BY' },
+  { alias: 'BATAS', standard: 'LIMIT' },
+];
+
+export function validateVaultId(raw: string): {
+  valid: boolean;
+  normalized: string;
+  errorCode?: 'EMPTY' | 'TOO_SHORT' | 'TOO_LONG' | 'INVALID_FORMAT' | 'RESERVED';
+} {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) {
+    return { valid: false, normalized: '', errorCode: 'EMPTY' };
+  }
+  if (normalized.length < 3) {
+    return { valid: false, normalized, errorCode: 'TOO_SHORT' };
+  }
+  if (normalized.length > 48) {
+    return { valid: false, normalized, errorCode: 'TOO_LONG' };
+  }
+  // 1st-level subdomain safe: lowercase alphanumeric and single hyphens only (no dots)
+  if (!/^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9]))*[a-z0-9]$/.test(normalized)) {
+    return { valid: false, normalized, errorCode: 'INVALID_FORMAT' };
+  }
+  if (RESERVED_VAULT_SLUGS.has(normalized)) {
+    return { valid: false, normalized, errorCode: 'RESERVED' };
+  }
+  return { valid: true, normalized };
+}
+
+export function validateSqlIdentifier(name: string): boolean {
+  return /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/.test(name.trim());
+}
+
+export function buildVaultEndpoints(
+  vaultId: string,
+  dataDomain = 'nurdb.tech',
+  controlDomain = 'nurdb.vz.gay'
+) {
+  return {
+    tenantHost: `https://${vaultId}.${dataDomain}`,
+    legacySubdomain: `https://${vaultId}-nurdb.vz.gay`,
+    restBase: `https://${controlDomain}/v1/${vaultId}`,
+    queryEndpoint: `https://${vaultId}.${dataDomain}/v1/query`,
+  };
+}
+
+// --- Base64URL & Web Crypto Helpers ---
+
+export function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+export function base64UrlToBytes(input: string): Uint8Array {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  const binary = atob(padded + '='.repeat(padLen));
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+export function randomTokenString(byteLength = 24): string {
+  const buf = new Uint8Array(byteLength);
+  crypto.getRandomValues(buf);
+  return bytesToBase64Url(buf);
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function importHmacKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+}
+
+export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+export interface SignedVaultTokenPayload {
+  jti: string;
+  vid: string;
+  role: TokenRole;
+  iat: number;
+  exp: number | null;
+}
+
+export async function mintVaultToken(
+  params: {
+    tokenId: string;
+    vaultId: string;
+    role: TokenRole;
+    expiresInSeconds?: number | null;
+  },
+  signingSecret: string
+): Promise<{ rawToken: string; prefix: string; expiresAt: string | null }> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const exp =
+    params.expiresInSeconds && params.expiresInSeconds > 0
+      ? nowSec + params.expiresInSeconds
+      : null;
+
+  const payload: SignedVaultTokenPayload = {
+    jti: params.tokenId,
+    vid: params.vaultId,
+    role: params.role,
+    iat: nowSec,
+    exp,
+  };
+
+  const payloadB64 = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const key = await importHmacKey(signingSecret);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  const sigB64 = bytesToBase64Url(new Uint8Array(sigBuf));
+
+  const kindPrefix = params.role === 'secret' ? 'nur_sec_' : 'nur_pub_';
+  const rawToken = `${kindPrefix}${payloadB64}.${sigB64}`;
+  const prefix = `${kindPrefix}${payloadB64.slice(0, 8)}...`;
+
+  return {
+    rawToken,
+    prefix,
+    expiresAt: exp ? new Date(exp * 1000).toISOString() : null,
+  };
+}
+
+export async function verifyVaultToken(
+  rawToken: string,
+  signingSecret: string,
+  expectedVaultId?: string
+): Promise<
+  | { valid: true; payload: SignedVaultTokenPayload }
+  | { valid: false; reason: 'MALFORMED' | 'BAD_SIGNATURE' | 'EXPIRED' | 'VAULT_MISMATCH' }
+> {
+  const trimmed = rawToken.trim();
+  const isSec = trimmed.startsWith('nur_sec_');
+  const isPub = trimmed.startsWith('nur_pub_');
+  if (!isSec && !isPub) {
+    return { valid: false, reason: 'MALFORMED' };
+  }
+
+  const body = trimmed.slice(8);
+  const dotIdx = body.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === body.length - 1) {
+    return { valid: false, reason: 'MALFORMED' };
+  }
+
+  const payloadB64 = body.slice(0, dotIdx);
+  const sigB64 = body.slice(dotIdx + 1);
+
+  try {
+    const key = await importHmacKey(signingSecret);
+    const expectedSig = new Uint8Array(
+      await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64))
+    );
+    const providedSig = base64UrlToBytes(sigB64);
+    if (!constantTimeEqual(expectedSig, providedSig)) {
+      return { valid: false, reason: 'BAD_SIGNATURE' };
+    }
+
+    const decodedText = new TextDecoder().decode(base64UrlToBytes(payloadB64));
+    const parsed = JSON.parse(decodedText) as SignedVaultTokenPayload;
+
+    if (!parsed || typeof parsed.vid !== 'string' || typeof parsed.jti !== 'string') {
+      return { valid: false, reason: 'MALFORMED' };
+    }
+
+    if ((isSec && parsed.role !== 'secret') || (isPub && parsed.role !== 'publishable')) {
+      return { valid: false, reason: 'MALFORMED' };
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (parsed.exp !== null && parsed.exp <= nowSec) {
+      return { valid: false, reason: 'EXPIRED' };
+    }
+
+    if (expectedVaultId && parsed.vid !== expectedVaultId) {
+      return { valid: false, reason: 'VAULT_MISMATCH' };
+    }
+
+    return { valid: true, payload: parsed };
+  } catch {
+    return { valid: false, reason: 'MALFORMED' };
+  }
+}
+
+// --- OIDC PKCE (S256) for accounts.vz.gay ---
+
+export async function generatePkcePair(): Promise<{
+  verifier: string;
+  challenge: string;
+}> {
+  const verifier = randomTokenString(32);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  const challenge = bytesToBase64Url(new Uint8Array(digest));
+  return { verifier, challenge };
+}
+
+export function buildVzAccountsAuthorizeUrl(params: {
+  issuer?: string;
+  clientId?: string;
+  redirectUri: string;
+  state: string;
+  codeChallenge: string;
+  scope?: string;
+}): string {
+  const base = (params.issuer || 'https://accounts.vz.gay').replace(/\/+$/, '');
+  const url = new URL(`${base}/oauth/authorize`);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('client_id', params.clientId || 'vznurdb');
+  url.searchParams.set('redirect_uri', params.redirectUri);
+  url.searchParams.set('scope', params.scope || 'openid profile email');
+  url.searchParams.set('state', params.state);
+  url.searchParams.set('code_challenge', params.codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
+  return url.toString();
+}
+
+// --- SSRF-Safe Webhook URL Validator ---
+
+export function validateSafeWebhookUrl(rawUrl: string): {
+  valid: boolean;
+  normalized?: string;
+  reason?: string;
+} {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { valid: false, reason: 'URL kosong' };
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, reason: 'Format URL tidak valid' };
+  }
+
+  if (parsed.protocol !== 'https:') {
+    return { valid: false, reason: 'Webhook wajib menggunakan protokol HTTPS' };
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost') ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^fc00:|^fe80:|^fd/i.test(host)
+  ) {
+    return { valid: false, reason: 'Alamat host internal atau privat tidak diizinkan' };
+  }
+
+  return { valid: true, normalized: parsed.toString() };
+}
+
+// --- Polymorphic Query Dialect Translator ---
+
+export function translatePolymorphicDialect(
+  rawQuery: string,
+  rules: VaultDialectRule[],
+  enabled: boolean
+): string {
+  if (!enabled || rules.length === 0) return rawQuery.trim();
+  let translated = rawQuery.trim();
+  // Replace whole-word custom tokens outside single-quoted string literals
+  const segments = translated.split(/('(?:''|[^'])*')/g);
+  const replaced = segments.map((seg, idx) => {
+    if (idx % 2 === 1) return seg; // string literal, do not touch
+    let out = seg;
+    for (const rule of rules) {
+      const cleanAlias = rule.alias.trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]{1,31}$/.test(cleanAlias)) continue;
+      const re = new RegExp(`\\b${cleanAlias}\\b`, 'gi');
+      out = out.replace(re, rule.standard);
+    }
+    return out;
+  });
+  translated = replaced.join('');
+  return translated;
+}
+
+// --- Safe Multi-Model SQL / JSON Query Engine ---
+
+const FORBIDDEN_SQL_PATTERNS = [
+  /\bATTACH\s+DATABASE\b/i,
+  /\bDETACH\s+DATABASE\b/i,
+  /\bLOAD_EXTENSION\b/i,
+  /\bPRAGMA\b/i,
+  /\bVACUUM\b/i,
+  /;\s*(DROP|DELETE|ALTER|INSERT|UPDATE|CREATE)\b/i,
+];
+
+function parseLiteralValue(raw: string): unknown {
+  const s = raw.trim();
+  if (/^NULL$/i.test(s)) return null;
+  if (/^TRUE$/i.test(s)) return true;
+  if (/^FALSE$/i.test(s)) return false;
+  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
+  if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
+    const inner = s.slice(1, -1).replace(/''/g, "'");
+    if ((inner.startsWith('{') && inner.endsWith('}')) || (inner.startsWith('[') && inner.endsWith(']'))) {
+      try {
+        return JSON.parse(inner);
+      } catch {
+        return inner;
+      }
+    }
+    return inner;
+  }
+  return s;
+}
+
+function splitTopLevelCsv(input: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let depth = 0;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      current += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      current += ch;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === '(' || ch === '{' || ch === '[') depth += 1;
+      if (ch === ')' || ch === '}' || ch === ']') depth = Math.max(0, depth - 1);
+      if (ch === ',' && depth === 0) {
+        parts.push(current.trim());
+        current = '';
+        continue;
+      }
+    }
+    current += ch;
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+export function extractJsonPath(source: unknown, jsonPath: string): unknown {
+  let obj = source;
+  if (typeof obj === 'string') {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return null;
+    }
+  }
+  if (obj === null || typeof obj !== 'object') return null;
+  const cleaned = jsonPath.replace(/^\$\.?/, '');
+  if (!cleaned) return obj;
+  const keys = cleaned.split('.');
+  let cur: unknown = obj;
+  for (const key of keys) {
+    if (cur === null || typeof cur !== 'object') return null;
+    cur = (cur as Record<string, unknown>)[key];
+  }
+  return cur ?? null;
+}
+
+function resolveRowExpr(row: Record<string, unknown>, expr: string): unknown {
+  const trimmed = expr.trim();
+  const jsonExtractMatch = trimmed.match(
+    /^json_extract\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*,\s*'([^']+)'\s*\)$/i
+  );
+  if (jsonExtractMatch) {
+    return extractJsonPath(row[jsonExtractMatch[1]], jsonExtractMatch[2]);
+  }
+  return row[trimmed];
+}
+
+function matchesWhereClause(row: Record<string, unknown>, whereClause?: string): boolean {
+  if (!whereClause || !whereClause.trim()) return true;
+  const conditions = whereClause.split(/\s+AND\s+/i);
+  for (const cond of conditions) {
+    const m = cond
+      .trim()
+      .match(
+        /^(json_extract\([^)]+\)|[a-zA-Z_][a-zA-Z0-9_]*)\s*(=|!=|<>|>=|<=|>|<|LIKE)\s*(.+)$/i
+      );
+    if (!m) return false;
+    const [, lhsExpr, rawOp, rhsRaw] = m;
+    const lhs = resolveRowExpr(row, lhsExpr);
+    const rhs = parseLiteralValue(rhsRaw);
+    const op = rawOp.toUpperCase();
+
+    if (op === '=') {
+      if (String(lhs ?? '').toLowerCase() !== String(rhs ?? '').toLowerCase()) return false;
+    } else if (op === '!=' || op === '<>') {
+      if (String(lhs ?? '').toLowerCase() === String(rhs ?? '').toLowerCase()) return false;
+    } else if (op === '>') {
+      if (!(Number(lhs) > Number(rhs))) return false;
+    } else if (op === '>=') {
+      if (!(Number(lhs) >= Number(rhs))) return false;
+    } else if (op === '<') {
+      if (!(Number(lhs) < Number(rhs))) return false;
+    } else if (op === '<=') {
+      if (!(Number(lhs) <= Number(rhs))) return false;
+    } else if (op === 'LIKE') {
+      const pattern = String(rhs ?? '')
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/%/g, '.*')
+        .replace(/_/g, '.');
+      if (!new RegExp(`^${pattern}$`, 'i').test(String(lhs ?? ''))) return false;
+    }
+  }
+  return true;
+}
+
+export function executeNurQuery(
+  vault: VaultRecord,
+  rawQuery: string,
+  options: { role?: TokenRole; useDialect?: boolean } = {}
+): QueryExecutionResult | QueryExecutionError {
+  const started = performance.now();
+  const trimmedRaw = rawQuery.trim();
+  if (!trimmedRaw) {
+    return { ok: false, code: 'EMPTY_QUERY', error: 'Kueri tidak boleh kosong.' };
+  }
+
+  const translated = translatePolymorphicDialect(
+    trimmedRaw,
+    vault.dialectRules,
+    options.useDialect ?? vault.dialectEnabled
+  ).replace(/;\s*$/, '');
+
+  for (const forbidden of FORBIDDEN_SQL_PATTERNS) {
+    if (forbidden.test(translated)) {
+      return {
+        ok: false,
+        code: 'FORBIDDEN_SQL',
+        error: 'Perintah sistem atau multi-statement berbahaya diblokir oleh mesin NurDB.',
+      };
+    }
+  }
+
+  const role = options.role ?? 'secret';
+
+  // SHOW TABLES
+  if (/^SHOW\s+TABLES$/i.test(translated)) {
+    const rows = vault.tables.map((t) => ({
+      table_name: t.name,
+      columns: t.columns.length,
+      rows: t.rows.length,
+      public_read: t.policy.publicRead,
+      public_write: t.policy.publicWrite,
+    }));
+    return {
+      ok: true,
+      statementType: 'SHOW',
+      translatedSql: translated,
+      columns: ['table_name', 'columns', 'rows', 'public_read', 'public_write'],
+      rows,
+      affectedRows: 0,
+      durationMs: Math.max(0.2, Number((performance.now() - started).toFixed(2))),
+      mutated: false,
+    };
+  }
+
+  // SELECT
+  const selectMatch = translated.match(
+    /^SELECT\s+(.+?)\s+FROM\s+([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+WHERE\s+(.+?))?(?:\s+ORDER\s+BY\s+([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+(ASC|DESC))?)?(?:\s+LIMIT\s+(\d+))?$/i
+  );
+  if (selectMatch) {
+    const [, projectionRaw, tableName, whereClause, orderCol, orderDir, limitRaw] = selectMatch;
+    const table = vault.tables.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
+    if (!table) {
+      return {
+        ok: false,
+        code: 'TABLE_NOT_FOUND',
+        error: `Tabel "${tableName}" tidak ditemukan di vault "${vault.id}".`,
+      };
+    }
+    if (role === 'publishable' && !table.policy.publicRead) {
+      return {
+        ok: false,
+        code: 'POLICY_DENIED',
+        error: `Akses baca publik ditolak oleh kebijakan tabel "${table.name}".`,
+      };
+    }
+
+    let filtered = table.rows.filter((r) => matchesWhereClause(r, whereClause));
+    if (orderCol) {
+      const dir = (orderDir || 'ASC').toUpperCase() === 'DESC' ? -1 : 1;
+      filtered = [...filtered].sort((a, b) => {
+        const av = a[orderCol];
+        const bv = b[orderCol];
+        if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
+        return String(av ?? '').localeCompare(String(bv ?? '')) * dir;
+      });
+    }
+
+    const maxCap = role === 'publishable' ? table.policy.maxRowsPerQuery : 500;
+    const limit = limitRaw ? Math.min(Number(limitRaw), maxCap) : maxCap;
+
+    // Handle COUNT(*)
+    if (/^COUNT\(\s*\*\s*\)(?:\s+AS\s+([a-zA-Z_][a-zA-Z0-9_]*))?$/i.test(projectionRaw.trim())) {
+      const aliasMatch = projectionRaw.trim().match(/AS\s+([a-zA-Z_][a-zA-Z0-9_]*)$/i);
+      const colName = aliasMatch ? aliasMatch[1] : 'count';
+      return {
+        ok: true,
+        statementType: 'SELECT',
+        translatedSql: translated,
+        columns: [colName],
+        rows: [{ [colName]: filtered.length }],
+        affectedRows: 0,
+        durationMs: Math.max(0.2, Number((performance.now() - started).toFixed(2))),
+        mutated: false,
+      };
+    }
+
+    const sliced = filtered.slice(0, limit);
+    if (projectionRaw.trim() === '*') {
+      const columns = table.columns.map((c) => c.name);
+      return {
+        ok: true,
+        statementType: 'SELECT',
+        translatedSql: translated,
+        columns,
+        rows: sliced.map((r) => ({ ...r })),
+        affectedRows: 0,
+        durationMs: Math.max(0.2, Number((performance.now() - started).toFixed(2))),
+        mutated: false,
+      };
+    }
+
+    const projExprs = splitTopLevelCsv(projectionRaw);
+    const outCols: string[] = [];
+    const outRows = sliced.map((row) => {
+      const rec: Record<string, unknown> = {};
+      projExprs.forEach((rawExpr) => {
+        const aliasMatch = rawExpr.match(/^(.+?)\s+AS\s+([a-zA-Z_][a-zA-Z0-9_]*)$/i);
+        const expr = aliasMatch ? aliasMatch[1].trim() : rawExpr.trim();
+        const label = aliasMatch ? aliasMatch[2] : expr;
+        if (!outCols.includes(label)) outCols.push(label);
+        rec[label] = resolveRowExpr(row, expr);
+      });
+      return rec;
+    });
+
+    if (outCols.length === 0) {
+      projExprs.forEach((rawExpr) => {
+        const aliasMatch = rawExpr.match(/^(.+?)\s+AS\s+([a-zA-Z_][a-zA-Z0-9_]*)$/i);
+        outCols.push(aliasMatch ? aliasMatch[2] : rawExpr.trim());
+      });
+    }
+
+    return {
+      ok: true,
+      statementType: 'SELECT',
+      translatedSql: translated,
+      columns: outCols,
+      rows: outRows,
+      affectedRows: 0,
+      durationMs: Math.max(0.2, Number((performance.now() - started).toFixed(2))),
+      mutated: false,
+    };
+  }
+
+  // INSERT INTO
+  const insertMatch = translated.match(
+    /^INSERT\s+INTO\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)$/i
+  );
+  if (insertMatch) {
+    const [, tableName, colsRaw, valsRaw] = insertMatch;
+    const table = vault.tables.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
+    if (!table) {
+      return {
+        ok: false,
+        code: 'TABLE_NOT_FOUND',
+        error: `Tabel "${tableName}" tidak ditemukan.`,
+      };
+    }
+    if (role === 'publishable' && !table.policy.publicWrite) {
+      return {
+        ok: false,
+        code: 'POLICY_DENIED',
+        error: `Akses tulis publik ditolak oleh kebijakan tabel "${table.name}".`,
+      };
+    }
+    const cols = splitTopLevelCsv(colsRaw).map((c) => c.trim());
+    const vals = splitTopLevelCsv(valsRaw).map(parseLiteralValue);
+    if (cols.length !== vals.length) {
+      return {
+        ok: false,
+        code: 'SYNTAX_ERROR',
+        error: 'Jumlah kolom dan nilai pada INSERT tidak cocok.',
+      };
+    }
+    const newRow: Record<string, unknown> = {};
+    for (const colDef of table.columns) {
+      if (colDef.primaryKey && colDef.type === 'TEXT') {
+        newRow[colDef.name] = `rec_${randomTokenString(6)}`;
+      } else if (colDef.type === 'TIMESTAMP') {
+        newRow[colDef.name] = new Date().toISOString();
+      } else {
+        newRow[colDef.name] = null;
+      }
+    }
+    cols.forEach((col, i) => {
+      newRow[col] = vals[i];
+    });
+    table.rows.unshift(newRow);
+    table.updatedAt = new Date().toISOString();
+
+    return {
+      ok: true,
+      statementType: 'INSERT',
+      translatedSql: translated,
+      columns: Object.keys(newRow),
+      rows: [newRow],
+      affectedRows: 1,
+      durationMs: Math.max(0.3, Number((performance.now() - started).toFixed(2))),
+      mutated: true,
+    };
+  }
+
+  // UPDATE
+  const updateMatch = translated.match(
+    /^UPDATE\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+SET\s+(.+?)(?:\s+WHERE\s+(.+))?$/i
+  );
+  if (updateMatch) {
+    const [, tableName, setRaw, whereClause] = updateMatch;
+    const table = vault.tables.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
+    if (!table) {
+      return {
+        ok: false,
+        code: 'TABLE_NOT_FOUND',
+        error: `Tabel "${tableName}" tidak ditemukan.`,
+      };
+    }
+    if (role === 'publishable' && !table.policy.publicWrite) {
+      return {
+        ok: false,
+        code: 'POLICY_DENIED',
+        error: `Akses ubah publik ditolak oleh kebijakan tabel "${table.name}".`,
+      };
+    }
+    const assignments = splitTopLevelCsv(setRaw).map((pair) => {
+      const eqIdx = pair.indexOf('=');
+      return {
+        col: pair.slice(0, eqIdx).trim(),
+        val: parseLiteralValue(pair.slice(eqIdx + 1)),
+      };
+    });
+    let affected = 0;
+    for (const row of table.rows) {
+      if (matchesWhereClause(row, whereClause)) {
+        for (const a of assignments) {
+          row[a.col] = a.val;
+        }
+        affected += 1;
+      }
+    }
+    if (affected > 0) table.updatedAt = new Date().toISOString();
+    return {
+      ok: true,
+      statementType: 'UPDATE',
+      translatedSql: translated,
+      columns: ['affected_rows'],
+      rows: [{ affected_rows: affected }],
+      affectedRows: affected,
+      durationMs: Math.max(0.3, Number((performance.now() - started).toFixed(2))),
+      mutated: affected > 0,
+    };
+  }
+
+  // DELETE
+  const deleteMatch = translated.match(
+    /^DELETE\s+FROM\s+([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+WHERE\s+(.+))?$/i
+  );
+  if (deleteMatch) {
+    const [, tableName, whereClause] = deleteMatch;
+    const table = vault.tables.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
+    if (!table) {
+      return {
+        ok: false,
+        code: 'TABLE_NOT_FOUND',
+        error: `Tabel "${tableName}" tidak ditemukan.`,
+      };
+    }
+    if (role === 'publishable' && !table.policy.publicWrite) {
+      return {
+        ok: false,
+        code: 'POLICY_DENIED',
+        error: `Akses hapus publik ditolak oleh kebijakan tabel "${table.name}".`,
+      };
+    }
+    const before = table.rows.length;
+    table.rows = table.rows.filter((r) => !matchesWhereClause(r, whereClause));
+    const affected = before - table.rows.length;
+    if (affected > 0) table.updatedAt = new Date().toISOString();
+    return {
+      ok: true,
+      statementType: 'DELETE',
+      translatedSql: translated,
+      columns: ['deleted_rows'],
+      rows: [{ deleted_rows: affected }],
+      affectedRows: affected,
+      durationMs: Math.max(0.3, Number((performance.now() - started).toFixed(2))),
+      mutated: affected > 0,
+    };
+  }
+
+  // CREATE TABLE
+  const createMatch = translated.match(
+    /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\((.+)\)$/i
+  );
+  if (createMatch) {
+    if (role === 'publishable') {
+      return {
+        ok: false,
+        code: 'POLICY_DENIED',
+        error: 'Membuat tabel memerlukan kunci rahasia (nur_sec_).',
+      };
+    }
+    const [, tableName, defsRaw] = createMatch;
+    if (!validateSqlIdentifier(tableName)) {
+      return { ok: false, code: 'SYNTAX_ERROR', error: 'Nama tabel tidak valid.' };
+    }
+    const existing = vault.tables.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
+    if (existing) {
+      return {
+        ok: true,
+        statementType: 'CREATE',
+        translatedSql: translated,
+        columns: ['table_name', 'status'],
+        rows: [{ table_name: existing.name, status: 'exists' }],
+        affectedRows: 0,
+        durationMs: Math.max(0.2, Number((performance.now() - started).toFixed(2))),
+        mutated: false,
+      };
+    }
+    const colDefs = splitTopLevelCsv(defsRaw).map((def): TableColumn => {
+      const tokens = def.trim().split(/\s+/);
+      const colName = tokens[0];
+      const rawType = (tokens[1] || 'TEXT').toUpperCase();
+      const validTypes: ColumnType[] = ['TEXT', 'INTEGER', 'REAL', 'BOOLEAN', 'JSON', 'TIMESTAMP'];
+      const type: ColumnType = validTypes.includes(rawType as ColumnType)
+        ? (rawType as ColumnType)
+        : 'TEXT';
+      return {
+        name: colName,
+        type,
+        primaryKey: /PRIMARY\s+KEY/i.test(def),
+        nullable: !/NOT\s+NULL/i.test(def),
+      };
+    });
+    const nowIso = new Date().toISOString();
+    vault.tables.push({
+      name: tableName,
+      description: 'Tabel baru dari Lenses',
+      columns: colDefs,
+      rows: [],
+      policy: { publicRead: false, publicWrite: false, maxRowsPerQuery: 100 },
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    return {
+      ok: true,
+      statementType: 'CREATE',
+      translatedSql: translated,
+      columns: ['table_name', 'columns'],
+      rows: [{ table_name: tableName, columns: colDefs.length }],
+      affectedRows: 1,
+      durationMs: Math.max(0.4, Number((performance.now() - started).toFixed(2))),
+      mutated: true,
+    };
+  }
+
+  return {
+    ok: false,
+    code: 'SYNTAX_ERROR',
+    error:
+      'Sintaks kueri tidak dikenali. Gunakan SELECT, INSERT INTO, UPDATE, DELETE, CREATE TABLE, atau SHOW TABLES.',
+  };
+}
+
+// --- Portable .nur Container Packaging & Export Utilities ---
+
+export async function packNurContainer(vault: VaultRecord): Promise<NurContainerBundle> {
+  const payload: NurContainerBundle['payload'] = {
+    id: vault.id,
+    name: vault.name,
+    description: vault.description,
+    mode: vault.mode,
+    branchName: vault.branchName,
+    dialectEnabled: vault.dialectEnabled,
+    dialectRules: vault.dialectRules,
+    tables: vault.tables,
+    relations: vault.relations,
+    flows: vault.flows,
+  };
+  const canonical = JSON.stringify(payload);
+  const checksum = await sha256Hex(canonical);
+  return {
+    format: 'nurdb.vault/v1',
+    exportedAt: new Date().toISOString(),
+    checksum,
+    payload,
+  };
+}
+
+export async function verifyAndUnpackNurContainer(rawText: string): Promise<
+  | { ok: true; bundle: NurContainerBundle }
+  | { ok: false; error: string }
+> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, error: 'Berkas .nur bukan format JSON kontainer yang valid.' };
+  }
+  const bundle = parsed as Partial<NurContainerBundle>;
+  if (bundle.format !== 'nurdb.vault/v1' || !bundle.payload || typeof bundle.checksum !== 'string') {
+    return { ok: false, error: 'Header format berkas .nur tidak sesuai standar nurdb.vault/v1.' };
+  }
+  const expectedChecksum = await sha256Hex(JSON.stringify(bundle.payload));
+  if (expectedChecksum !== bundle.checksum) {
+    return {
+      ok: false,
+      error: 'Integritas checksum SHA-256 berkas .nur tidak cocok (berkas rusak atau dimodifikasi).',
+    };
+  }
+  if (!Array.isArray(bundle.payload.tables)) {
+    return { ok: false, error: 'Struktur tabel di dalam berkas .nur tidak valid.' };
+  }
+  return { ok: true, bundle: bundle as NurContainerBundle };
+}
+
+function escapeCsvCell(val: unknown): string {
+  const raw =
+    val === null || val === undefined
+      ? ''
+      : typeof val === 'object'
+        ? JSON.stringify(val)
+        : String(val);
+  // Neutralize spreadsheet formula injection (=, +, -, @) when opened in Excel/Sheets
+  const safe = /^[=+\-@]/.test(raw) ? `'${raw}` : raw;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export function exportTableToCsv(table: VaultTable): string {
+  const headers = table.columns.map((c) => c.name);
+  const lines = [headers.map(escapeCsvCell).join(',')];
+  for (const row of table.rows) {
+    lines.push(headers.map((h) => escapeCsvCell(row[h])).join(','));
+  }
+  return lines.join('\n');
+}
+
+function escapeSqlValue(val: unknown): string {
+  if (val === null || val === undefined) return 'NULL';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
+  if (typeof val === 'boolean') return val ? '1' : '0';
+  const str = typeof val === 'object' ? JSON.stringify(val) : String(val);
+  return `'${str.replace(/'/g, "''")}'`;
+}
+
+export function exportVaultToSql(vault: VaultRecord): string {
+  const lines: string[] = [
+    `-- NurDB Portable SQL Dump`,
+    `-- Vault: ${vault.id} (${vault.branchName})`,
+    `-- Generated: ${new Date().toISOString()}`,
+    '',
+  ];
+  for (const table of vault.tables) {
+    const colLines = table.columns.map((c) => {
+      const pk = c.primaryKey ? ' PRIMARY KEY' : '';
+      const nn = c.nullable === false ? ' NOT NULL' : '';
+      return `  ${c.name} ${c.type}${pk}${nn}`;
+    });
+    lines.push(`CREATE TABLE IF NOT EXISTS ${table.name} (`);
+    lines.push(colLines.join(',\n'));
+    lines.push(`);`);
+    for (const row of table.rows) {
+      const cols = table.columns.map((c) => c.name);
+      const vals = cols.map((c) => escapeSqlValue(row[c]));
+      lines.push(`INSERT INTO ${table.name} (${cols.join(', ')}) VALUES (${vals.join(', ')});`);
+    }
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+export function computeVaultStorageBytes(vault: Pick<VaultRecord, 'tables' | 'relations' | 'flows'>): number {
+  return new TextEncoder().encode(
+    JSON.stringify({ tables: vault.tables, relations: vault.relations, flows: vault.flows })
+  ).byteLength;
+}
+
+export function computeTtlStatus(
+  expiresAt: string | null,
+  nowMs = Date.now()
+): {
+  isEphemeral: boolean;
+  isExpired: boolean;
+  remainingMs: number;
+  labelId: string;
+  labelEn: string;
+} {
+  if (!expiresAt) {
+    return {
+      isEphemeral: false,
+      isExpired: false,
+      remainingMs: Infinity,
+      labelId: 'Permanen',
+      labelEn: 'Permanent',
+    };
+  }
+  const targetMs = new Date(expiresAt).getTime();
+  const remainingMs = Math.max(0, targetMs - nowMs);
+  if (remainingMs <= 0) {
+    return {
+      isEphemeral: true,
+      isExpired: true,
+      remainingMs: 0,
+      labelId: 'Kedaluwarsa',
+      labelEn: 'Expired',
+    };
+  }
+  const totalMinutes = Math.floor(remainingMs / 60000);
+  const hours = Math.floor(totalMinutes / 60);
+  const days = Math.floor(hours / 24);
+  if (days >= 1) {
+    const remHours = hours % 24;
+    return {
+      isEphemeral: true,
+      isExpired: false,
+      remainingMs,
+      labelId: `${days}h ${remHours}j tersisa`,
+      labelEn: `${days}d ${remHours}h left`,
+    };
+  }
+  if (hours >= 1) {
+    const remMin = totalMinutes % 60;
+    return {
+      isEphemeral: true,
+      isExpired: false,
+      remainingMs,
+      labelId: `${hours}j ${remMin}m tersisa`,
+      labelEn: `${hours}h ${remMin}m left`,
+    };
+  }
+  return {
+    isEphemeral: true,
+    isExpired: false,
+    remainingMs,
+    labelId: `${Math.max(1, totalMinutes)}m tersisa`,
+    labelEn: `${Math.max(1, totalMinutes)}m left`,
+  };
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}

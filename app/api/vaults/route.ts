@@ -1,0 +1,61 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getSessionFromRequest, verifySameOriginCsrf } from '@/lib/server-auth';
+import {
+  createVaultRecord,
+  listVaultSummaries,
+  type VaultTemplateId,
+} from '@/lib/nurdb-store';
+import type { VaultMode } from '@/shared/nurdb-core';
+
+export async function GET(req: NextRequest) {
+  const session = await getSessionFromRequest(req);
+  if (!session) {
+    return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
+  }
+  const vaults = listVaultSummaries(session.sub);
+  return NextResponse.json({ vaults });
+}
+
+export async function POST(req: NextRequest) {
+  if (!verifySameOriginCsrf(req)) {
+    return NextResponse.json({ error: 'Permintaan lintas origin ditolak.' }, { status: 403 });
+  }
+  const session = await getSessionFromRequest(req);
+  if (!session) {
+    return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = (await req.json()) as Record<string, unknown>;
+  } catch {
+    return NextResponse.json({ error: 'Payload JSON tidak valid.' }, { status: 400 });
+  }
+
+  const allowedTemplates: VaultTemplateId[] = [
+    'blank',
+    'ecommerce',
+    'game_leaderboard',
+    'crm_forms',
+  ];
+  const template = allowedTemplates.includes(body.template as VaultTemplateId)
+    ? (body.template as VaultTemplateId)
+    : 'blank';
+  const mode: VaultMode = body.mode === 'ephemeral' ? 'ephemeral' : 'permanent';
+
+  const result = createVaultRecord(session.sub, {
+    id: typeof body.id === 'string' ? body.id : '',
+    name: typeof body.name === 'string' ? body.name : '',
+    description: typeof body.description === 'string' ? body.description : '',
+    mode,
+    ttlHours: typeof body.ttlHours === 'number' ? body.ttlHours : Number(body.ttlHours) || null,
+    template,
+    regionLabel: typeof body.regionLabel === 'string' ? body.regionLabel : undefined,
+  });
+
+  if (!result.ok) {
+    return NextResponse.json({ error: result.error }, { status: result.status });
+  }
+
+  return NextResponse.json({ vault: result.vault }, { status: 201 });
+}

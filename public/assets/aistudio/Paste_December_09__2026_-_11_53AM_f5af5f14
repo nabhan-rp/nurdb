@@ -1,0 +1,1283 @@
+Conversation Log
+https://github.com/eclipse-theia
+
+coba car/beri ide, cari insight, metode , dan cara untuk membuat cloud IDE pengembangan dar Theia (source ada semua di github nya, saya sudah sertakan), namun dengan berjalan secara serverless di infrastruktur cloudflare workers paid (tanpa vps) soalnya di cloudflare pun saya sudah bisa membuat layanan konverter file dengan nyambungin ke containers seperti di https://convert.vz.gay sc: https://github.com/nabhan-rp/vzconvert . Coba jalajahi/telusuri, barangkali bisa membangun IDE di cf dengan d1, kv, r2, do, containers, tun, sfu, streams, images, rules, ai search, neuron ai, dan layanan/fasilitas lain yang ada di fasilitas cloudflare workers paid dan sekitarnya.
+
+Membangun Cloud IDE berbasis Eclipse Theia secara serverless di ekosistem Cloudflare Workers Paid sangat memungkinkan—bahkan bisa jauh lebih hemat dan kreatif dibanding pendekatan VPS/Kubernetes (theia-cloud), asalkan frontend, state workspace, dan compute backend dipisahkan secara tegas.
+
+Pengalaman Anda menghubungkan Workers ke Containers pada convert.vz.gay (vzconvert) sudah berada di jalur yang tepat. Namun, berbeda dengan layanan konverter file yang sifatnya request–response singkat (stateless), Cloud IDE punya 3 tantangan berat: koneksi WebSocket jangka panjang, kebutuhan RAM untuk Node.js + Language Server (LSP) + Extension Host, dan disk Container Cloudflare yang bersifat ephemeral (hilang saat sleep/restart).
+
+1. Memahami Arsitektur Eclipse Theia untuk Cloudflare
+
+Di repositori eclipse-theia/theia, Theia memiliki dua target build utama yang sangat menentukan arsitektur Anda di Cloudflare:
+
+Target browser (Client–Server Standar)
+Frontend: UI berbasis Lumino + Monaco Editor + InversifyJS DI.
+Backend: Proses Node.js + Express yang menangani FileSystem, terminal PTY (node-pty), Git CLI, VS Code extensions (.vsix via OpenVSX di @theia/plugin-ext), dan LSP (tsserver, pyright, gopls, dll.). Keduanya berkomunikasi lewat JSON-RPC di atas WebSocket (/services/*).
+Kenapa tidak bisa langsung di Worker biasa? Runtime Worker (workerd) dibatasi 128 MB RAM per isolate dan tidak mendukung node-pty, child_process.spawn, maupun akses disk Linux native. Jadi Node.js backend Theia harus berjalan di Cloudflare Containers / Sandbox SDK (atau digantikan API edge).
+Target browser-only (examples/browser-only)
+Build Theia murni menjadi aset statis HTML/JS/CSS tanpa backend Node.js sama sekali.
+Menggunakan FileSystemProvider sisi klien (seperti OPFSFileSystemProvider berbasis Origin Private File System di browser), Web Workers, dan WebAssembly (Wasm) / Web Extensions.
+Nilai Tambah Bawaan: @theia/ai
+Theia modern sudah memiliki framework AI vendor-neutral (@theia/ai-ide, @theia/ai-chat) yang mendukung custom LLM provider dan MCP (Model Context Protocol).
+2. Tiga Pilihan Metode & Arsitektur di Cloudflare Workers Paid
+Opsi A: Pure Edge / Zero-Container (Paling Murah, Cold Start 0 ms)
+
+Cocok untuk coding playground, IDE web/JS/TS/Python (via Pyodide/Wasm), atau editor ringan untuk ribuan pengguna dengan biaya mendekati batas paket dasar $5/bulan.
+
+UI: Build Theia dengan "target": "browser-only" dan host di Workers Static Assets.
+Filesystem: Buat implementasi custom FileSystemProvider di frontend Theia yang membaca/menulis ke OPFS secara instan di browser, lalu melakukan sinkronisasi diff lewat WebSocket ke Durable Objects (DO SQLite) → snapshot ke R2 + Git versioning ke Cloudflare Artifacts.
+Eksekusi Kode: Jalankan kode JS/TS atau preview API ringan menggunakan Dynamic Workers (worker_loaders) (isolasi per eksekusi) atau Wasm di Web Worker browser.
+Limitasi: Tidak bisa menjalankan binary Linux native (gcc, rust, docker, node-pty bash penuh) atau ekstensi .vsix Node.js.
+Opsi B: Full Cloud IDE (Decoupled Theia browser + Containers)
+
+Cocok untuk IDE lengkap setara Gitpod/Codespaces dengan terminal bash penuh, kompiler native, dan dukungan penuh ekstensi OpenVSX.
+
+Trik Wajib — Pisahkan Frontend dari Container: Secara default, Express di backend Theia ikut melayani folder statis lib/frontend (yang ukurannya puluhan MB). Jangan lakukan ini di Container karena memboroskan CPU, cold-start, dan Container egress (\$0.025–\$0.05/GB).
+Caranya:
+Compile image di CI (GitHub Actions) menggunakan node:24-bookworm + multi-stage browser.Dockerfile. (Jangan pernah build Theia di dalam runtime container karena webpack + native build butuh 4–8+ GB RAM).
+Ekstrak hasil lib/frontend saat CI dan deploy ke Workers Static Assets (ingat batas 25 MiB per file di Static Assets—aktifkan webpack splitChunks, dan jika ada file .wasm >25 MiB taruh di R2).
+Di frontend Theia, override WebSocketConnectionProvider.createWebSocket() untuk mengarahkan koneksi /services/* ke Worker router Anda → diteruskan ke Durable Object & Container di port 3000.
+Gunakan Sandbox SDK (@cloudflare/sandbox@next) atau @cloudflare/containers untuk menjalankan proses Theia backend + terminal + preview port.
+Opsi C: Hybrid Edge-First (Rekomendasi Arsitektur Terbaik)
+
+Menggabungkan kecepatan Opsi A dan kekuatan Opsi B:
+
+Saat user membuka URL IDE, UI Theia langsung terbuka <200 ms dari Edge (Workers Static Assets + metadata file tree dari DO SQLite / R2 + cache lokal OPFS). User bisa langsung membaca dan mengedit kode tanpa menunggu Container cold-start (1–3 detik + waktu boot Node Theia).
+Perubahan file disimpan cepat ke DO SQLite / R2 / Artifacts.
+Cloudflare Container (standard-1 atau Sandbox) baru dibangunkan (lazy-wake) hanya ketika user membuka Terminal PTY, menekan tombol Run/Build, atau mengaktifkan LSP/Extension Host native.
+Begitu user diam beberapa menit, Container kembali sleep (\$0 compute) sementara editor di browser tetap responsif di sisi Edge. Ini bisa memangkas biaya Container hingga 70–90%.
+3. Pemetaan Layanan Cloudflare Workers Paid untuk Cloud IDE
+
+Berikut cara memaksimalkan seluruh ekosistem layanan yang Anda sebutkan (beserta beberapa layanan penting yang sering terlewat) sekaligus jebakan (gotchas) teknisnya:
+
+A. Compute, Storage, & Git Version Control
+Layanan	Peran Ideal di Cloud IDE	Catatan Teknis, Limit, & Jebakan (Workers Paid)
+Workers + Static Assets	API Gateway, auth JWT, router subdomain workspace, dan host bundle statis UI Theia.	Maks 25 MiB per file & 100.000 file/versi; 10 juta request & 30 juta CPU ms/bln included (\$5/bln base).
+Durable Objects (DO)	WorkspaceDO (1 DO = 1 Workspace): state container, ACL kolaborator, antrean sync R2, dan server CRDT (Yjs) untuk multiplayer live coding.	Tiap DO punya hingga 10 GB SQLite. Jebakan WebSocket: Selama DO memegang WebSocket terbuka dengan accept(), DO & Container tidak sleep. Wajib buat idle-timeout agar DO memutus/mengistirahatkan sesi ke Container dan bisa memakai WebSocket Hibernation API (biaya durasi \$0 saat idle).
+Containers & Sandbox SDK	Menjalankan Node.js backend Theia, LSP (tsserver, pyright, gopls), terminal PTY, compiler, dan dev server user.	Jangan pakai lite (256 MiB RAM)—Theia backend idle ~140–200 MiB dan dengan Extension Host + LSP akan langsung OOM. Minimal basic (1 GiB RAM) atau idealnya standard-1 (4 GiB RAM, 1/2 vCPU, 8 GB disk) hingga standard-4 (12 GiB). Disk ephemeral! Pakai setInactivityTimeout / sleepAfter untuk auto-sleep; billing per 10 ms aktif.
+R2 Object Storage	Menyimpan snapshot/tarball workspace (termasuk node_modules) agar tidak npm install ulang tiap cold-start, cache .vsix OpenVSX, dan aset/file >25 MiB.	Di Sandbox SDK (0.x: mountBucket, 1.0/Containers: S3Mount + S3Gateway FUSE s3fs), jangan taruh node_modules atau .git di FUSE R2 karena setiap stat()/readdir() berubah jadi HTTP call (sangat lambat & boros operasi). Gunakan R2 FUSE hanya untuk /data (dataset/media), sedangkan /workspace tetap di disk container dan di-backup/restore ke R2.
+Cloudflare Artifacts (Open Beta, Paid)	Git-compatible storage native di Cloudflare (env.ARTIFACTS) sebagai remote Git internal per proyek!	100.000 repo & 1 GB/bln included (maks 1 GB/repo, 64 MiB/push). Fitur killer: repo.fork() instan di server untuk tombol "Use Starter Template" tanpa git clone eksternal, dan commit langsung dari Worker via isomorphic-git.
+D1	Control plane global: data user, organisasi, daftar workspace, kuota/billing menit container, dan registry plugin.	Batas keras 10 GB per database (Paid: 100.000 DB included, jadi bisa sharding 1 D1 per organisasi/tim jika perlu).
+Workers KV	Cache read-heavy: user settings.json Theia, session token, metadata OpenVSX, dan mapping routing subdomain preview.	Jangan pakai untuk penyimpanan file yang sering di-edit atau lock state, karena KV eventually consistent dan dibatasi 1 write/detik per key (429).
+B. Kecerdasan Buatan (@theia/ai)
+Workers AI ("Neuron AI"): Bisa menjadi backend LLM bawaan untuk chat, inline edit, dan code completion di @theia/ai-ide tanpa API key eksternal. Model yang relevan di katalog Workers AI antara lain @cf/qwen/qwen2.5-coder-32b-instruct (coding), @cf/qwen/qwq-32b & @cf/deepseek-ai/deepseek-r1-distill-qwen-32b (reasoning), serta @cf/meta/llama-4-scout-17b-16e-instruct (multimodal). Kuota gratis 10.000 Neurons/hari, selebihnya \$0.011 / 1.000 Neurons.
+AI Gateway: Wajib dipasang di depan Workers AI maupun provider luar (OpenAI/Anthropic/Gemini untuk mode Bring Your Own Key). Memberikan response caching (sangat hemat untuk autocomplete berulang), rate-limiting per user, dan log token.
+AI Search (dulu AutoRAG) vs Vectorize:
+AI Search: Paling cepat diimplementasikan untuk fitur "Ask Your Codebase" dengan menyinkronkan isi repo dari R2 ke AI Search (Paid: hingga 5.000 instance, 1 juta file/instance, batas 10 MiB per file teks/kode, 1.000 semantic + 1.000 full-text query gratis/bln).
+Vectorize + Workers AI Embeddings: Pilih ini jika Anda ingin indeks kode berbasis AST (Tree-sitter per fungsi/simbol) yang ter-update secara real-time tepat saat user menekan Ctrl+S.
+C. Networking, Preview, Kolaborasi Realtime, & Media
+Cloudflare Tunnel (tun / cloudflared) & Workers VPC:
+Skenario Hybrid BYO-Compute: User membuka UI Theia di domain Cloudflare Anda, tetapi backend/GPU/database privatnya berjalan di PC lokal atau server kantor user yang terhubung lewat cloudflared → Worker memanggilnya via Workers VPC (fetch() atau raw TCP connect()) tanpa membuka port publik.
+Dev Server Preview: Untuk aplikasi yang dijalankan user di dalam IDE (npm run dev di port 3000/5173), gunakan Sandbox exposePort + proxyToSandbox (dengan wildcard custom domain *.preview.domain.com) atau Sandbox tunnels (*.trycloudflare.com / named tunnel) untuk sharing sementara.
+Cloudflare Realtime SFU & RealtimeKit:
+Memungkinkan fitur Voice/Video Huddle & Screen Share langsung di sidebar Theia untuk pair programming (kuota gratis 1.000 GB egress/bulan; data masuk ke CF gratis).
+Ide lanjutan: Gunakan WebRTC DataChannels (canReply) untuk sinkronisasi kursor/CRDT berlatensi rendah antar peer, atau Realtime WebSocket Adapter untuk menyambungkan Voice Coding Agent (audio PCM ke Workers AI) langsung di dalam room huddle IDE.
+Cloudflare Stream & Cloudflare Images (Fitur diferensiasi, bukan core editor):
+Stream (\$5 / 1.000 menit stored, bebas biaya bandwidth terpisah): Fitur "Record Bug / Code Walkthrough" langsung dari tab browser ke Stream (via TUS upload), atau menyematkan video materi di workspace bootcamp/edukasi.
+Images (\$5 / 100.000 stored, \$1 / 100.000 delivered): Asset browser & optimizer otomatis untuk proyek web/game, serta kompresi screenshot UI sebelum dikirim ke model AI vision saat debugging.
+D. Routing, Keamanan, & Layanan Tambahan yang Sangat Potensial
+Rules, Snippets, WAF, & Turnstile:
+Catatan penting: Cloudflare Snippets membutuhkan plan zone Pro/Business/Enterprise (tidak tersedia di zone DNS Free meskipun Anda berlangganan Workers Paid \$5). Jika memakai zone DNS Free, seluruh logika rewrite host/cookie dan verifikasi JWT cukup ditangani di Worker. Jika memakai zone Pro+, Snippets bagus untuk menyuntikkan header COOP/COEP (syarat SharedArrayBuffer bila memakai Wasm threads) dan memblokir request tidak berizin sebelum membangunkan Worker/Container.
+Turnstile + WAF Rate Limiting: Sangat dianjurkan di depan endpoint pembangkit Container (start()) agar bot/scraper tidak memicu cold-start Container dan membengkakkan tagihan.
+Cloudflare Access: Cara tercepat memasang SSO (GitHub/Google) jika IDE ini dipakai pribadi atau tim internal tanpa perlu menulis sistem autentikasi sendiri.
+Layanan Tambahan yang Layak Ditambahkan:
+Dynamic Workers (worker_loaders): Menjalankan script/preview JS/TS kecil atau plugin sandbox secara instan di V8 isolate (\$0.002/unique dynamic worker/hari) tanpa membangunkan Container.
+Browser Rendering (Browser Run): Di Workers Paid sudah termasuk 10 jam/bulan & 10 concurrent browser. Bisa dibuat menjadi panel "Live In-IDE Preview + Visual Inspector" di mana AI Agent (@theia/ai) mengambil screenshot & error console dari preview app user yang berjalan di exposePort.
+Workflows & Queues: Untuk pekerjaan asinkron yang tahan gagal saat workspace idle: cloning repo besar, npm install awal, snapshot ke R2 sebelum tidur, dan re-indexing AI Search/Vectorize.
+Workers for Platforms (\$25/bulan tambahan) + Cloudflare for SaaS: Jika suatu saat Anda ingin user bisa menekan tombol "1-Click Deploy" langsung dari dalam Theia IDE untuk men-deploy proyek mereka ke Worker & custom domain masing-masing.
+4. Roadmap Implementasi Praktis (Dari MVP ke Production)
+
+Jika Anda ingin langsung bereksperimen membangun prototipe (mengadaptasi pola Worker → Container yang sudah berjalan di vzconvert):
+
+Fase 1 — MVP "Theia-in-Container" + Split Assets (1–2 hari)
+Ambil browser.Dockerfile dari repositori eclipse-theia/theia-ide (atau examples/browser dari eclipse-theia/theia) dan build image di GitHub Actions.
+Uji di Workers Paid dengan instance standard-1 (4 GiB RAM) dan setInactivityTimeout (misalnya 10–15 menit).
+Pisahkan lib/frontend ke Workers Static Assets, lalu modifikasi WebSocketConnectionProvider agar koneksi /services/* diarahkan via Worker → Durable Object → Container port 3000.
+Fase 2 — Persistensi Workspace & Anti-OOM (3–5 hari)
+Pasang Cloudflare Artifacts (env.ARTIFACTS) untuk Git repo per proyek dan R2 snapshot (createBackup / tarball zstd) untuk menyimpan /workspace saat Container hendak sleep (onActivityExpired / beforeSleep) dan me-restore saat wake.
+Tambahkan idle detector di WorkspaceDO agar WebSocket Theia tidak menahan Container tetap menyala saat tab browser dibiarkan terbuka semalaman.
+Fase 3 — Preview Ports & @theia/ai + Workers AI
+Tambahkan routing wildcard domain untuk exposePort / proxyToSandbox agar user bisa mengakses localhost:3000/5173 mereka dari browser.
+Hubungkan modul @theia/ai-chat ke Worker endpoint yang memanggil AI Gateway → Workers AI (qwen2.5-coder-32b-instruct) yang diperkaya konteks dari AI Search atau Vectorize.
+Fase 4 — Optimasi Biaya (Menuju Hybrid Edge-First)
+Pindahkan file explorer dan text editor ringan ke DO SQLite + OPFS supaya Container hanya menyala saat dibutuhkan oleh terminal, LSP, atau build.
+
+Jika Anda tertarik mengeksekusi salah satu fase di atas di repo ini (/home/nabhanrp/_project/unul-cloud-ide), beri tahu saja ingin mulai dari Opsi A (browser-only + Edge), Opsi B (Container + Split Assets), atau Opsi C (Hybrid)—kita bisa langsung susun struktur proyek dan konfigurasinya.
+
+Cloud IDE punya 3 tantang…  kalau ini referensinya? ini https://desk.vz.gay  sc: https://github.com/nabhan-rp/vzdesk itu seperti google docs (workspace) clone atau ms. office online yang kolaboratif real time write & editing , di situ ada 17 jenis aplikasi + 4 layanan yang belum ada/belum include di google workspace dan ms. office, selain itu di akun github saya juga banyak laynann ber repo /vz* dan /search-engine yang sudh saya buat, meski itu bantuan google ai studio juga
+
+Sedang mengambil konfigurasi wrangler dan pola integrasi dari repo vzrtc, vzbuilder, vzcodeplace, vzfiles, vzmail, search-engine, serta detail storage tiering di vzdesk dan vzconvert untuk memetakan bagaimana ekosistem Anda bisa disatukan dengan Theia. Saya tunggu sebentar hingga pengambilan data selesai.
+
+Jika vzdesk (desk.vz.gay) dan seluruh ekosistem vz* / search-engine di akun GitHub Anda dijadikan referensi, Anda sebenarnya sudah memecahkan 70% infrastruktur paling sulit untuk membangun Cloud IDE di Cloudflare Workers Paid—bahkan dengan pola yang lebih matang daripada setup Theia standar.
+
+Setelah menelusuri struktur vzdesk, vzconvert, vzrtc, vzbuilder, vzcodeplace, vzfiles, vzmail, dan search-engine, berikut pemetaan akurat antara pola yang sudah Anda bangun dengan 3 tantangan berat Cloud IDE berbasis Eclipse Theia.
+
+1. Membandingkan vzdesk vs Cloud IDE Theia pada 3 Tantangan Utama
+A. Tantangan 1: Koneksi WebSocket Jangka Panjang
+Yang sudah Anda pecahkan di vzdesk: Di cloudflare/durable-object.ts (DeskRoomDO), Anda sudah memakai WebSocket Hibernation API (acceptWebSocket, serializeAttachment) sehingga ratusan tab yang diam/idle memakan biaya durasi $0 (0 GB-s), lengkap dengan presence & ACL per-user.
+Perbedaan saat masuk ke Theia: Pada Theia standar (browser target), koneksi /services/* adalah WebSocket langsung ke Node.js backend di dalam Container. Selama koneksi WebSocket ke Container dibiarkan hidup, Cloudflare Container tidak bisa masuk mode sleep (tetap menagih RAM & Disk).
+Cara menggabungkannya: Pakai pola DeskRoomDO sebagai IdeWorkspaceDO (WebSocket Gatekeeper + Hibernation) di depan Container:
+Editor frontend terhubung lewat WebSocket ke IdeWorkspaceDO (selalu murah dan bisa hibernate).
+Edit teks, file tree, presence kursor kolaborator (CRDT), dan chat AI tetap hidup di IdeWorkspaceDO tanpa menyalakan Container.
+Koneksi ke Container (untuk Terminal PTY / LSP native) hanya dibuka saat aktif dan diputus otomatis setelah idle timeout (misalnya 3–5 menit tanpa input terminal/build), sehingga Container langsung sleepAfter = "1m" seperti di vzconvert.
+B. Tantangan 2: Kebutuhan RAM (Node.js + LSP + Extension Host)
+Kenapa vzdesk ringan tanpa Container: Seluruh 17 aplikasi vzdesk (docs, sheets, draw, flowcharts, math, ekonometrics, dll.) menjalankan mesin editornya di browser React, bukan di server. Worker hanya menjadi router & storage engine.
+Terjemahannya ke Theia:
+Untuk mode ringan (browser-only Theia): Jika targetnya editor web/JS/TS/Python(Wasm)/PHP-preview/Markdown, Anda bisa meniru 100% pola vzdesk: 0 Container! Seluruh Monaco Editor, OPFSFileSystemProvider, dan Wasm Language Server berjalan di browser user.
+Untuk mode penuh (Linux Bash, npm/bun, python, gcc, ekstensi .vsix Node.js): Terapkan pola Modular Container Split yang sudah Anda buktikan di vzconvert/wrangler.toml (lite 256 MiB / basic 1 GiB / standard-1 4 GiB / standard-2 6 GiB):
+Jangan masukkan semua bahasa ke satu image gemuk.
+Pisahkan menjadi beberapa kelas container sesuai profil proyek:
+RunnerBasicContainer (basic — 1 GiB RAM, 4 GB disk): khusus Node.js/Bun/Python ringan + PTY shell (cukup jika editor/LSP ringan ditangani browser).
+TheiaFullContainer (standard-1 — 4 GiB RAM, 8 GB disk): full Theia Node backend + Extension Host + LSP native (tsserver, pyright, dll.).
+HeavyToolchainContainer (standard-2 — 6 GiB RAM, 12 GB disk): Go/Rust/C++ build berat, dengan sleepAfter = "1m" setelah build selesai.
+C. Tantangan 3: Disk Ephemeral Container vs Persistensi File
+Senjata rahasia Anda di vzdesk: Anda sudah membangun storageTiering.ts (Tier 1 D1 inline <=180 KB → Tier 2 D1 gzip+base64 chunks <=220 KB dengan 0 R2 write saat autosave → Tier 3 idle offload ke R2 setelah 10 menit) dan cowDeltaEngine.ts (CoW revision delta + keyframe tiap 15 revisi + arsip revisi lama ke R2).
+Adaptasi penting untuk Cloud IDE (agar tidak salah kaprah):
+Di vzdesk, 1 dokumen = 1 payload JSON. Di IDE, 1 proyek punya ratusan/ribuan file source code + puluhan ribu file di node_modules. Jangan simpan node_modules atau tiap file kecil ke D1 (akan menghabiskan kuota rows written D1).
+Pembagian layer storage paling optimal untuk Theia di Cloudflare:
+D1 (IDE_DB): Hanya untuk metadata proyek, permission ACL, billing kuota menit Container, dan indeks publikasi (cukup 1–2 DB atau shard per kategori/tier, tidak perlu 22 DB seperti 17 jenis dokumen vzdesk).
+IdeWorkspaceDO (SQLite) + R2: Menyimpan file kode teks proyek (working tree aktif) dengan logika tiering/delta ala storageTiering.ts & cowDeltaEngine.ts agar edit & undo/history tetap instan walau Container sedang mati.
+Cloudflare Artifacts (env.ARTIFACTS): Simpan versi Git resmi tiap proyek di Artifacts (100.000 repo & 1 GB pertama/bulan gratis di Workers Paid, 1 GB/repo). Keuntungan besar: tombol "Clone Template" dari vzcodeplace bisa memakai repo.fork() di sisi server dalam hitungan milidetik.
+R2 (IDE_CACHE_R2): Khusus menyimpan tarball zstd node_modules / .venv yang di-key berdasar hash package-lock.json/bun.lock, plus file aset >1 MB. Saat Container cold-start, entrypoint mengekstrak cache node_modules dari R2 dalam beberapa detik—tanpa npm install ulang dari internet.
+2. BluePrint "VZ Code Studio": Menyatukan Ekosistem vz* yang Sudah Ada
+
+Dari daftar repo Anda, terlihat Anda bahkan sempat mengetes konsep VZ Code Studio (vz-ayo-main-kopi-pw), dan seluruh komponen ekosistem Anda di Cloudflare Account yang sama bisa langsung disambungkan lewat Service Binding ([[services]]) dengan latensi ~0 ms (seperti pola di vzdesk/docs/02-integrasi-cross-worker-cloudflare.md):
+
+Repo / Layanan Anda yang Sudah Ada	Peran Langsung di Cloud IDE Theia	Cara Integrasi Teknis
+accounts.vz.gay (Auth0 SSO)	Login terpusat developer & verifikasi JWT di Worker/DO.	Gunakan workerAuthMiddleware + auth0JwtVerify yang sudah ada di vzdesk.
+vzdesk (DeskRoomDO, storageTiering, cowDeltaEngine)	Mesin Real-time Collaboration (live coding bareng di Monaco), WebSocket Hibernation, dan CoW Revision History tanpa Container.	Jadikan dasar IdeWorkspaceDO & sinkronisasi file tree edge sebelum menyentuh Container.
+vzconvert (ConverterRPC, 4 Containers, Queues, SYNC_CONTRACT.md)	Pipeline konversi aset proyek di IDE (SVG/RAW/AVIF/WOFF2/PDF docs) + referensi pola Hybrid Routing / Circuit Breaker (MEDIA_WORKER_URL).	Panggil lewat [[services]] (ConverterRPC) atau adaptasi pola cf_primary_azure_fallback jika ada build ekstrem (Gradle/Docker) di luar batas RAM Container Cloudflare.
+vzrtc (CALLS_APP_ID, TURN_SERVICE_ID, TalkSignalingDO)	Pair Programming Audio/Video Huddle & Screen Share langsung di panel kanan/bawah Theia.	Hubungkan lewat Service Binding ke vzrtc + Cloudflare Realtime SFU (1.000 GB egress/bulan gratis) + WebRTC DataChannel untuk kursor latensi ultra-rendah.
+vzcodeplace (codeplace.vz.gay)	Template Marketplace & Extension Hub untuk Theia.	Tombol "Open in VZ Code Studio" melakukan repo.fork() di Cloudflare Artifacts atau hydrate tarball R2 menjadi workspace baru.
+vzbuilder (OpenNext + vz-wildcard-proxy + CF_ZONE_ID_JAJANSERVER_WEB_ID)	1-Click Deploy & Wildcard Preview (*.kopi.pw, *.orgz.top, atau *.preview.vz.gay via Cloudflare for SaaS).	Preview dev server di Container (exposePort / proxyToSandbox) atau publish hasil build statis/Worker ke domain tenant Anda.
+search-engine (search.vz.gay)	Basis AI Copilot & Documentation Search di @theia/ai.	Tiru pola penghemat kuota Workers AI di search-engine (model cepat llama-3.1-8b / coding qwen2.5-coder-32b-instruct + AI Search / Vectorize untuk RAG codebase + Brave Search untuk docs terbaru).
+vzmail (VZMAIL_SERVICE, IMAGES, LINKS_KV) & vzfiles	Notifikasi invite kolaborator/CI lewat imy.li, optimasi screenshot bug dengan binding [images], dan export ZIP proyek besar via vzfiles.	Sudah tersedia via [[services]] VZMAIL_SERVICE dan FILES_DB seperti di vzdesk/wrangler.toml.
+3. Poin Krusial Jika Anda Memulai Proyek Ini (Agar Tidak Nabrak Batas Platform)
+Pisahkan Static Bundle Theia dari Container (Pelajaran untuk vzconvert → Theia):
+Bundle frontend Theia bisa berukuran puluhan MB. Deploy hasil build frontend (lib/frontend) ke Workers Static Assets ([assets], persis seperti di vzdesk/wrangler.toml) dengan splitChunks webpack agar setiap file < 25 MiB (batas per file Static Assets). File .wasm yang lebih besar dari 25 MiB taruh di R2.
+Override WebSocketConnectionProvider di Theia frontend agar /services/* diarahkan ke IdeWorkspaceDO / Container route, sehingga tab IDE terbuka instan dari Edge CDN tanpa menunggu Container bangun.
+Jangan Jalankan Build Theia di Runtime Container:
+Kompilasi eclipse-theia + node-pty membutuhkan 4–8+ GB RAM. Build Docker image Theia backend di GitHub Actions dan push image siap pakai ke Cloudflare Container registry (wrangler deploy), bukan yarn build saat container menyala.
+Waspadai jebakan browser-only vs Full .vsix:
+Kalau Anda ingin biaya paling mirip vzdesk (hampir gratis per user idle), mulai dari examples/browser-only + OPFS + IdeWorkspaceDO + Dynamic Workers (worker_loaders) untuk menjalankan JS/TS, lalu nyalakan Cloudflare Sandbox SDK (@cloudflare/sandbox@next) hanya saat user menekan tombol "Open Terminal / Run Native".
+Sebaliknya, jika tujuan utamanya menjalankan semua ekstensi VS Code (OpenVSX) dan bahasa C++/Java/Rust/Python penuh sejak awal, langsung pakai model Decoupled Theia browser + standard-1 Container dengan IdeWorkspaceDO sebagai pemutus otomatis saat idle.
+Lindungi Endpoint Wake-up Container:
+Pasang Turnstile (seperti yang sudah Anda pakai di vz.gay) + Rate Limit di KV (CONVERT_KV pattern) pada endpoint yang membangunkan Container agar bot/crawler tidak memicu cold-start Container massal.
+(Catatan: Cloudflare Snippets di Rules hanya tersedia untuk zone berbayar Pro/Business/Enterprise, bukan zone Free—jadi di domain vz.gay jika masih DNS Free, cukup lakukan validasi JWT/routing di Worker utama seperti worker-desk.ts.)
+
+Kalau Anda ingin langsung membangun fondasi VZ Code Studio di workspace ini (/home/nabhanrp/_project/unul-cloud-ide), kita bisa mulai menyusun kerangka awal Hybrid Edge-First (Frontend Theia browser-only atau Decoupled browser + IdeWorkspaceDO ala DeskRoomDO + integrasi Sandbox/Container ala vzconvert). Mau difokuskan ke stack bahasa apa dulu untuk prototipe pertamanya (Web/Node/TS, Python, atau Full multi-language Theia)?
+
+Opsi A: Pure Edge / Zero-… kalau buat run and compile gcc dan llvm kedepannya apakah bisa, dengan opsi yang itu?Caranya: Compile image di…  kalau tambah 1 layanan dari google colab pro (include subscription saa google one pro sama google ai studio pro) untuk cloud ide ini apakah memungkinkan?Batas keras 10 GB per dat… Usage
+November 22 - December 22
+Usage
+Total databases
+
+44
+/ 50,000
+Usage
+Rows read
+
+2.15M
+/ 25B
+Usage
+Rows written
+
+20.83k
+/ 50M
+Usage
+Total storage
+
+7.52 MB
+/ 5 GB
+Metered storage
+
+878.87 kB-mo kok searang 2026-07-12 cuma 50 ribu ya?(dengan wildcard custom d…  itu sub domain tingkat 3 emang bisa ya? bukannya kalau domainnya free kan ga bisa kecuali pakai advanced cert manager.Cloudflare Access: Cara t…  saya sudah bisanya menggunakan auth0 sih untuk itu, tetapi sepertinya cf access bisa juga ya untuk B2B , karena auth0 ada limit 25K MAU / tenant.Dynamic Workers (worker_l… ini beneran pay as you go tanpa jatah gratis yang include sama workers paid? atau itu layanan di dalam workers for saas/workers for platform?
+
+Semua poin dan koreksi yang Anda angkat tepat sasaran. Berikut jawaban teknis dan angka resmi untuk keenam pertanyaan tersebut:
+
+1. Run & Compile GCC dan LLVM di Opsi A (Pure Edge / Zero-Container)
+LLVM / Clang: Bisa secara terbatas, menggunakan Clang + LLD yang dikompilasi ke WebAssembly (clang.wasm + wasi-libc / libc++-wasi) dan dijalankan di Web Worker dengan WASI shim di browser (contoh implementasi: YoWASP, wasm-clang, atau Wasmer JS SDK).
+Batasan nyata: Ukuran toolchain clang.wasm + sysroot mencapai 20–50+ MB (harus ditaruh di R2 + cache browser/OPFS karena batas per file Workers Static Assets adalah 25 MiB). Kompilasi C++ besar (<iostream>, template kompleks) di Wasm jauh lebih lambat, dibatasi RAM tab browser, dan tidak bisa memakai syscall Linux penuh (fork, raw socket, library .so native, CMake kompleks, atau gdb).
+GCC: Tidak praktis jalan native di browser (harus lewat emulator x86/RISC-V di Wasm seperti v86 atau container2wasm, yang terlalu lambat untuk IDE harian).
+Kesimpulan: Untuk latihan C/C++ atau single-file playground, Clang-to-WASI di Opsi A sudah cukup. Tetapi untuk GCC/G++, Makefile/CMake, GDB/LLDB, dan library Linux asli, wajib menggunakan Opsi B atau Opsi C (Cloudflare Container standard-1 / standard-2).
+2. Menambah Layanan Google Colab Pro (+ Google One Pro & AI Studio Pro) ke Cloud IDE
+
+Harus dipisahkan antara API AI dan Compute VM Colab karena kebijakan (Terms of Service) dan sistem tagihannya berbeda:
+
+Google AI Studio / Gemini API (untuk @theia/ai): Sangat memungkinkan & 100% aman. Anda bahkan sudah menggunakannya lewat @google/genai di vzdesk dan vzconvert. Namun perlu dicatat bahwa langganan konsumen Google One AI Pro (chat web Gemini / fitur Workspace) terpisah dari kuota API Google AI Studio / Gemini Developer API (mengikuti kuota free-tier API atau billing Google Cloud API tersendiri).
+Google Colab Pro sebagai runtime / backend IDE publik: Tidak disarankan untuk layanan publik multi-user (vz.gay), meskipun secara teknis bisa diakali:
+Risiko Banned Akun Utama: Google Colab Terms of Service melarang penggunaan Colab sebagai server hosting persisten, proxy/tunnel tidak resmi (ngrok/cloudflared/colab_ssh), atau backend aplikasi untuk pihak lain. Karena akun Colab Pro Anda terhubung dengan Google One Pro, risiko akun Google utama terkena sanksi anti-abuse terlalu besar.
+Tidak Serverless & Tidak Multi-Tenant: Colab tidak menyediakan API resmi untuk men-spawn VM otomatis per user di belakang layar—sesi tetap terikat login interaktif pengguna, punya batas durasi idle/runtime, dan disknya tidak persisten.
+Integrasi Resmi Colab–IDE: Saat ini Google hanya menyediakan jembatan resmi untuk pemakaian pribadi (seperti ekstensi resmi Colab di VS Code yang berjalan via jalur terotorisasi, bukan untuk dijadikan backend SaaS publik).
+Alternatif aman jika butuh GPU / Build berat: Tetap gunakan pola adapter eksternal seperti MEDIA_WORKER_URL di vzconvert/SYNC_CONTRACT.md (menghubungkan Worker ke VM/GPU server legal milik sendiri via Cloudflare Tunnel + Workers VPC atau webhook HMAC).
+3. D1 Dashboard Total databases: 44 / 50,000 & Total storage: 7.52 MB / 5 GB
+
+Terima kasih sudah melampirkan angka langsung dari dashboard Anda. Penjelasan persisnya:
+
+Kenapa batas database di dashboard tertulis 50,000 (bukan 100,000): Pada paket Workers Paid, batas default per akun saat ini memang 50.000 database D1 (angka 100,000 / 1,000,000 di sebagian dokumentasi pricing merujuk ke batas setelah mengajukan Limit Increase atau batas tagihan tambahan \$0.10/DB/bulan). Dengan pemakaian Anda sekarang (44 / 50,000), masih tersisa ~49.956 DB, dan untuk Cloud IDE Anda cukup memakai 1–2 D1 untuk metadata proyek (bukan 1 DB per file).
+Kenapa Total storage tertulis 7.52 MB / 5 GB (padahal tadi disebut 10 GB): Itu dua metrik yang berbeda:
+5 GB di dashboard Anda = Kuota total storage gratis (included) di paket Workers Paid \$5/bln (akumulasi seluruh 44 database Anda). Jika total storage Anda melewati 5 GB, database tetap berjalan normal, hanya saja kelebihannya ditagih pay-as-you-go sebesar $0.75 per GB-bulan.
+10 GB per database = Batas keras maksimum ukuran 1 database tunggal di D1 (tidak bisa diperbesar lebih dari 10 GB per DB).
+4. Subdomain Tingkat 3 (*.preview.domain.com) vs Free SSL
+
+Koreksi Anda 100% benar.
+
+Universal SSL gratis Cloudflare (baik di zona DNS Free, Pro, maupun Business) hanya mencakup apex (domain.com) dan wildcard tingkat 1 (*.domain.com).
+Subdomain wildcard tingkat lanjut seperti 3000-ws123.preview.domain.com (*.preview.domain.com) akan gagal di handshake TLS (ERR_SSL_VERSION_OR_CIPHER_MISMATCH), kecuali Anda membeli add-on Advanced Certificate Manager (ACM) \$10/bulan per zona (atau memakai mode DNS-only dengan SSL origin sendiri).
+Solusi $0 SSL (langsung cocok dengan pola vzbuilder & vzcodeplace Anda):
+Ratakan menjadi Wildcard Tingkat 1 (*.domain.com): Gunakan pemisah strip -, misalnya https://p3000-ws123.kopi.pw atau https://ws123-3000.orgz.top. Karena hanya 1 tingkat di bawah apex (*.kopi.pw), Universal SSL gratis meng-cover 100% tanpa perlu ACM! (Sekaligus mengisolasi domain utama vz.gay dari kode preview buatan user, persis seperti prinsip keamanan yang sudah Anda tulis di vzbuilder/wrangler.toml.)
+Atau gunakan Cloudflare for SaaS (seperti CF_ZONE_ID_JAJANSERVER_WEB_ID di vzbuilder Anda): gratis untuk 100 custom hostnames pertama (\$0.10/hostname/bln berikutnya), karena tiap hostname dibuatkan sertifikat individualnya sendiri.
+5. Auth0 (Limit 25K MAU) vs Cloudflare Access untuk B2B
+
+Untuk skenario SaaS / ekosistem publik vz.gay atau B2B eksternal dengan ribuan user, Cloudflare Access kurang tepat dijadikan pengganti Auth0:
+
+Model Harga Cloudflare Access berbasis Seat (Per-User):
+Tier gratis Cloudflare Zero Trust hanya mencakup maksimal 50 user (lebih dari 50 user langsung terblokir jika tetap di tier Free).
+Paket berbayarnya (Pay-as-you-go) adalah $7 per user / bulan. Untuk 1.000 user B2B eksternal, biayanya mencapai \$7.000/bulan—jauh lebih mahal dibanding Auth0 maupun penyedia B2B auth lain.
+Peruntukan Asli: Cloudflare Access dirancang untuk tim internal / karyawan / kontraktor / akses admin DevOps (misalnya memproteksi admin.vz.gay atau IDE internal perusahaan untuk <= 50 developer secara gratis), bukan sebagai customer identity untuk aplikasi SaaS komersial.
+Strategi jika khawatir mentok limit 25K MAU Free di Auth0:
+Tetap gunakan accounts.vz.gay (Auth0) untuk konsistensi seluruh layanan vz.gay selama masih di bawah 25K MAU, sambil membuat verifikasi token di Worker bersifat standar OIDC/JWKS (tidak mengunci ke SDK Auth0 saja).
+Bila mendekati 25K MAU atau butuh multi-tenant B2B tanpa batas MAU/seat mahal, Anda bisa beralih ke Auth server mandiri berbasis Workers + D1 (misalnya Better Auth / OpenAuth) atau self-host Logto / Authentik / Keycloak di satu instance kecil.
+6. Dynamic Workers (worker_loaders) — Pay-as-you-go, Jatah Gratis, & Bedanya dengan Workers for Platforms
+
+Ada jatah gratisnya di dalam Workers Paid (\$5/bln), dan ini BUKAN eksklusif milik Workers for Platforms (\$25/bln). Rincian resminya:
+
+Status Paket: Dynamic Workers (worker_loaders) tersedia di Workers Paid (\$5/bln) (tidak tersedia di Workers Free).
+Jatah Gratis (Included) di Workers Paid:
+1.000 unique Dynamic Workers per bulan sudah termasuk gratis.
+Overage: $0.002 per unique Dynamic Worker per hari setelah melewati 1.000. (Tips: unik dihitung dari kombinasi ID + kode; jika kode user tidak berubah dan Anda memanggil ID stabil lewat .get(), tidak dihitung sebagai pembuatan baru).
+Request & CPU time: Tetap memakai kuota bulanan Workers Paid Anda yang sudah included (10 juta request dan 30 juta CPU ms/bulan, selebihnya \$0.30/juta request & \$0.02/juta CPU ms).
+Perbedaan dengan Workers for Platforms (\$25/bln):
+Dynamic Workers (worker_loaders) = in-process runtime sandbox sementara untuk mengeksekusi potongan kode JS/TS user atau tool AI agent (Code Mode) secara instan di dalam V8 isolate.
+Workers for Platforms (\$25/bln, included 20M req + 60M CPU ms) = platform multi-tenant deployment jika Anda ingin menyediakan tombol "Deploy Proyek User jadi Live Worker Permanen" dengan dispatch namespace, isolasi tagihan, dan routing custom domain masing-masing pelanggan.
+Setelah menelusuri strukt… masih ada yang terlewat wkkw seperti repo vzmenfess, vzgreen, vzfithealth dan vzgames (itu yang games juga ada mode multiplayer)
+
+Wah, lengkap banget ternyata "pabrik" layanan di akun GitHub Anda—dan justru 4 repo tambahan ini (vzgames, vzmenfess, vzgreen, vzfithealth) menyimpan beberapa pola yang paling krusial untuk Cloud IDE Theia, terutama dari sisi multiplayer join-code, keamanan domain user-generated code, dan lockdown produksi.
+
+Berikut hal-hal spesifik dari 4 repo tersebut yang bisa langsung diadopsi ke Theia Cloud IDE (VZ Code Studio):
+
+1. vzgames (games.vz.gay & MultiplayerRoomDO) — Kunci untuk Live Pair-Programming & Safe Preview
+
+Dari vzgames/wrangler.toml dan cloudflare/schema.sql, ada 4 mekanisme emas yang sangat cocok dipindahkan ke Theia IDE:
+
+Pola "6-Character Room Access Code" (MultiplayerRoomDO):
+Di vzgames, Host login memakai Auth0 SSO (accounts.vz.gay), lalu player lain bisa bergabung cukup dengan 6 karakter Room Access Code (gaya Among Us / Undercover) tanpa wajib bikin akun SSO dulu.
+Penerapan di Theia IDE: Sangat cocok untuk fitur "Live Coding Classroom / Technical Interview / Quick Pair-Programming"! Pemilik workspace membuka proyek lewat SSO, klik Share Live Session, lalu IdeWorkspaceDO menerbitkan kode 6 karakter agar tamu/murid bisa ikut melihat kursor, chat, atau edit di Monaco secara real-time (dengan kontrol peran viewer/editor ala vzdesk).
+Pola standalone_whitelist & standalone_requests untuk Code Hosting:
+Di vzgames/cloudflare/schema.sql, user bisa mengunggah bundle HTML5/JS/CSS ke GAMES_R2 (vz-games-bundles), tetapi untuk mendapat subdomain publik mandiri ada gerbang moderasi & standalone_whitelist.
+Penerapan di Theia IDE: Kalau nanti user bisa menjalankan preview atau publish web dari dalam Theia ke subdomain publik, gerbang whitelist + moderasi seperti vzgames ini wajib ada supaya subdomain Anda tidak disalahgunakan untuk halaman phishing.
+Catatan SSL pada *.game.vz.gay di vzgames/wrangler.toml:
+Di vzgames/wrangler.toml terlihat komentar route *.game.vz.gay/*. Seperti yang kita bahas sebelumnya, karena itu subdomain tingkat 3 (label ke-4), kalau belum memakai Advanced Certificate Manager (\$10/bln), lebih aman diratakan ke tingkat 2 (<slug>-game.vz.gay atau domain khusus seperti *.kopi.pw) agar tetap terlindungi Universal SSL gratis.
+Integrasi Langsung IDE ↔ vzgames:
+Theia IDE Anda bisa langsung punya preset/template "Game Studio (HTML5/Canvas/Phaser)" yang tombol "Publish to VZ Games"-nya langsung mendorong hasil build dist/ ke GAMES_R2 & vz_games_db!
+2. vzmenfess & vzgreen — Standar Hardening Keamanan Container & Edge
+
+Cloud IDE punya risiko penyalahgunaan jauh lebih tinggi dibanding web biasa karena user bisa menulis & mengeksekusi kode. Pola dari vzmenfess/wrangler.toml dan vzgreen/wrangler.toml langsung menjawab sisi keamanannya:
+
+Lockdown workers_dev = false & preview_urls = false + ALLOWED_ORIGINS:
+Di kedua repo ini Anda sengaja mematikan akses langsung *.workers.dev dan preview_urls agar traffic tidak bisa melewati lapisan proteksi domain utama (vz.gay).
+Wajib untuk Theia Container: Pastikan endpoint yang membangunkan Container/Sandbox hanya bisa dipanggil dari origin resmi dan terautentikasi, sehingga tidak ada yang bisa memicu cold-start Container via URL *.workers.dev.
+Turnstile + Abuse Pipeline (support.vz.gay + EVIDENCE_BUCKET R2):
+Menyatukan Turnstile sebelum pembuatan workspace/Container baru + sistem tiket support.vz.gay + bucket bukti di R2 (vz-green-evidence pattern) untuk mencatat log/snapshot jika ada workspace yang melanggar batas (misal crypto mining atau port scanning dari dalam Container).
+3. vzfithealth (OpenNext + Multi-Host + Cron Cache Warm-up)
+
+Dari vzfithealth/wrangler.toml, pola yang sangat berguna untuk Theia IDE adalah:
+
+Cron Trigger (*/15 * * * *) untuk Cache Warm-up di KV: Di Cloud IDE, Cron ini bisa dimanfaatkan untuk:
+Menghangatkan cache katalog OpenVSX extensions (.vsix populer) dan template proyek dari vzcodeplace ke KV agar sidebar Extensions Theia instan tanpa memukul API eksternal tiap request.
+Membersihkan/mengompresi snapshot Container yang sudah lama idle di R2.
+Pola 2-in-1 Multi-Host Worker: Satu Worker bisa menangani studio.vz.gay (UI Theia) sekaligus host API/gateway terpisah tanpa perlu banyak deploy.
+4. Peta Besar Ekosistem Anda jika Disatukan ke "VZ Code Studio"
+
+Kalau dilihat secara utuh di Cloudflare Account Anda, hampir seluruh komponen Cloud IDE modern sudah ada di repositori Anda sendiri—tinggal dirangkai:
+
+UI & Workspace Core: Eclipse Theia (browser-only atau Decoupled browser) di Workers Static Assets + Auth0 accounts.vz.gay.
+Real-time Collab & Live Room: Gabungan DeskRoomDO (vzdesk) + 6-digit Guest Join Code (MultiplayerRoomDO di vzgames) + Audio/Video/Screen Share (CALLS_APP_ID di vzrtc).
+Storage & Versioning: storageTiering + cowDeltaEngine (vzdesk) + Cloudflare Artifacts (Git) + R2 (cache node_modules & aset besar).
+Compute Eksekusi & Build: Arsitektur Modular Container Split + Queue/DO Tracker + Hybrid External Fallback ala vzconvert.
+AI & Search: Pola penghemat kuota Workers AI + Brave Search (search-engine) + AI Search/Vectorize untuk @theia/ai.
+Template, Media, & Deploy: Fork template dari vzcodeplace, olah aset via ConverterRPC (vzconvert) & [images] (vzmail), lalu publish web hasil ngoding ke vzbuilder (*.kopi.pw / *.orgz.top) atau mini-game ke vzgames—semuanya diproteksi lockdown vzmenfess/vzgreen.
+
+Menariknya, semua itu sudah memakai pola satu bahasa konfigurasi yang konsisten (TypeScript + wrangler.toml + D1 + KV + R2 + DO + Auth0) di akun Cloudflare Anda. Jika mau, kita bisa mulai merancang arsitektur teknis & wrangler.toml awal di /home/nabhanrp/_project/unul-cloud-ide sesuai target bahasa/ekstensi yang paling ingin Anda prioritaskan dulu.
+
+Solusi $0 SSL (langsung c… berarti bisa misalnya domain unul.dev / ai.unul.dev untuk domain utama (itu sudah HTTP 200), dan domain unul.app (itu sudah aktif di whois, tetapi belum ada servernya) buat seperti google ai studio yang domain east-asia**-*-.run.app ?
+
+Sangat bisa—bahkan itulah arsitektur standar industri (dual-domain isolation), persis seperti pola Google AI Studio (aistudio.google.com ↔ *.run.app), Vercel (vercel.com ↔ *.vercel.app), atau CodeSandbox (codesandbox.io ↔ *.csb.app).
+
+Memakai unul.dev / ai.unul.dev sebagai Control Plane (IDE Theia, login Auth0, API) dan unul.app sebagai Sandbox Preview Wildcard Domain (*.unul.app) tanpa server fisik/VPS sangat ideal di Cloudflare Workers Paid.
+
+1. Kenapa Format *.unul.app Cocok Sekali dengan Cloudflare Sandbox & Free SSL
+
+Format URL pratinjau bawaan Cloudflare Sandbox SDK (exposePort() + proxyToSandbox()) memang didesain satu tingkat dengan pemisah strip (-):
+
+text
+https://<port>-<sandbox-id>-<token>.unul.app
+Contoh: https://3000-ws123-a9f2k.unul.app
+$0 SSL (Universal SSL Gratis): Karena 3000-ws123-a9f2k.unul.app hanya 1 tingkat di bawah apex (*.unul.app), Universal SSL gratis Cloudflare meng-cover 100% di zona Free tanpa perlu membeli Advanced Certificate Manager (\$10/bln).
+Wajib diingat tentang .dev dan .app (HSTS Preload): Kedua TLD (.dev dan .app) masuk daftar Google HSTS Preload di semua browser modern—artinya HTTP polos tidak pernah diizinkan browser, semuanya wajib HTTPS valid. Itu sebabnya pola 1-level wildcard dengan strip (*-*.unul.app) menjadi krusial agar tidak pernah memicu error sertifikat di browser.
+Tanpa Server Asal (VPS): Karena domain unul.app belum punya server, Anda tidak perlu VPS sama sekali. Worker Cloudflare Anda langsung bertindak sebagai origin sekaligus proxy ke Sandbox/Container.
+2. Cara Setup DNS & wrangler.toml untuk unul.dev + unul.app
+Tambahkan unul.app ke Cloudflare DNS (plan Free sudah cukup) di Account Cloudflare yang sama dengan Worker Anda.
+Di DNS unul.app, buat record dummy origin seperti pola *.vz.gay Anda sebelumnya:
+Type: AAAA | Name: * | Content: 100:: | Proxied (awan oranye)
+(Opsional) Type: AAAA | Name: @ | Content: 100:: | Proxied (untuk redirect https://unul.app → https://ai.unul.dev).
+Di wrangler.toml, gunakan Zone routes (JANGAN custom_domain = true): Di Cloudflare Workers, custom_domain = true tidak mendukung wildcard (*). Jadi gunakan routes:
+toml
+routes = [
+  { pattern = "ai.unul.dev/*", zone_name = "unul.dev" },
+  { pattern = "*.unul.app/*", zone_name = "unul.app" }
+]
+
+Lalu di handler fetch() Worker Anda (atau Worker khusus gateway unul.app yang terhubung via Service Binding), panggil proxyToSandbox(request, env) paling awal untuk mencegat traffic *.unul.app dan meneruskannya ke port Container yang sesuai (dengan exposePort(port, { hostname: "unul.app" })).
+
+(Catatan: pastikan pada setting SSL/TLS zona unul.app dan unul.dev tidak disetel ke Off atau Flexible; gunakan Full atau Full (strict).)
+
+3. Keamanan & Isolasi Origin (unul.dev vs unul.app)
+
+Memisahkan unul.dev dan unul.app memberi 3 keuntungan keamanan besar:
+
+Isolasi Total dari Domain Utama & vz.gay: Kode HTML/JS buatan user yang dijalankan di https://3000-ws123-k8x.unul.app tidak bisa mengakses cookie sesi Auth0, token JWT, localStorage, maupun IndexedDB milik ai.unul.dev atau unul.dev (dan reputasi domain utama unul.dev / vz.gay tetap aman jika suatu saat ada preview user yang bermasalah).
+Isolasi Antar-Preview di *.unul.app (Catatan Public Suffix List):
+Browser memisahkan localStorage dan IndexedDB antar 3000-userA.unul.app dan 3000-userB.unul.app (karena beda Origin).
+Namun, sebelum domain unul.app didaftarkan ke Public Suffix List (PSL) (sama seperti .run.app, .github.io, atau konsep yang Anda terapkan untuk *.imy.li di vzmail), browser masih menganggap keduanya berada dalam Site (eTLD+1) yang sama (unul.app).
+Solusi sebelum masuk PSL:
+Jangan pernah menaruh cookie sesi atau token global di Domain=.unul.app.
+Jika sebuah preview butuh autentikasi privat, keluarkan cookie dengan prefix __Host- (misal Set-Cookie: __Host-preview_auth=...; Secure; HttpOnly; Path=/ tanpa atribut Domain=) agar browser menguncinya hanya untuk satu subdomain persis tersebut.
+Anti-Abuse untuk Preview Publik:
+Tambahkan header X-Robots-Tag: noindex, nofollow, noarchive pada respon preview *.unul.app (seperti pola /s/:token di vzdesk) agar preview sementara milik user tidak diindeks Google dan tidak memancing flag phishing.
+Untuk preview yang dibagikan permanen ke publik, Anda tetap bisa menerapkan gerbang whitelist/moderasi seperti standalone_whitelist di vzgames.
+
+Jadi kombinasi ai.unul.dev (Theia IDE + Auth + API) + *.unul.app (Wildcard Sandbox Preview) adalah pasangan yang sangat rapi, aman, dan 100% gratis di sisi DNS/SSL-nya.
+
+Strategi jika khawatir me… tetapi alasan saya menggunakan auth0 itu supaya db nya aman, tidak terkena brute force atau serangan cyber lainnya, karena sekarang cybersecurty baik red team ataupun blue team karena ada ai power nya lebih kuat, sedangkan pakai auth0, soal security berarti sudah ditangani sama atuh0 kan
+
+Pendekatan Anda sangat masuk akal, terutama di era serangan berbasis AI (automated credential stuffing, password spraying, dan brute force terdistribusi). Tidak menyimpan hash password user di D1 sendiri dan mendelegasikan urusan identitas ke Auth0 memang membuang risiko terbesar kebocoran database kredensial.
+
+Secara garis besar, berikut pembagian apa yang sudah ditangani Auth0 versus apa yang tetap harus dijaga di lapis Cloudflare Worker & Container Cloud IDE Anda (Shared Responsibility Model):
+
+1. Yang Sudah Ditangani Auth0 (dan Batas Paket Free vs Berbayar)
+Keamanan Kredensial & Password: Hashing, penyimpanan kredensial, reset password, dan flow login OAuth 2.1 / OIDC + PKCE seluruhnya ditangani di sisi Auth0, bukan di D1 Anda.
+Attack Protection Bawaan di Tier Free (hingga 25K MAU):
+Brute-Force Protection: Memblokir percobaan login beruntun ke satu akun tertentu dari sebuah IP.
+Suspicious IP Throttling: Menahan trafik login berkecepatan tinggi dari satu IP yang menyasar banyak akun sekaligus (credential stuffing).
+Yang Baru Terbuka di Paket Berbayar Auth0 (Belum Masuk Tier Free):
+Bot Detection (auth challenge anti-bot otomatis di halaman login) dan Breached Password Detection (pengecekan password bocor di dark web) umumnya membutuhkan upgrade paket berbayar / add-on keamanan di Auth0.
+Kabar baiknya: Karena domain Anda sudah di Cloudflare, kekurangan di lapis luar ini bisa ditutup dengan Cloudflare WAF + Bot Fight Mode + Turnstile pada endpoint sensitif (vz.gay, unul.dev, unul.app).
+2. Empat Celah di Cloud IDE yang Tidak Otomatis Ditangani Auth0
+
+Auth0 menjaga pintu autentikasi ("siapa Anda"), tetapi setelah token masuk ke Worker, penyerang modern tetap membidik celah otorisasi dan runtime:
+
+Verifikasi Token di Worker (AUTH0_AUDIENCE & JWKS):
+Pada vzdesk dan vzrtc, terlihat Anda masih memakai AUTH0_AUDIENCE = "" (yang menghasilkan opaque token dan diverifikasi via /userinfo). Untuk Cloud IDE yang sering membuka WebSocket dan banyak API call, memanggil /userinfo berulang kali berisiko terkena rate limit (429) dari Auth0.
+Praktik terbaik Auth0: Daftarkan Custom API (Audience) di Auth0 Dashboard (misal https://api.unul.dev), isi AUTH0_AUDIENCE, dan verifikasi Access Token JWT (RS256) secara lokal di Worker menggunakan https://accounts.vz.gay/.well-known/jwks.json (wajib cek iss, aud, exp, alg). Pastikan selalu mengirim Access Token ke API/Worker (jangan kirim ID Token), dan biarkan SDK React menyimpan token secara in-memory (hindari localStorage agar tahan XSS) dengan Refresh Token Rotation aktif.
+BOLA / IDOR (Broken Object Level Authorization):
+Auth0 hanya memastikan "user ini adalah auth0|123", bukan "apakah auth0|123 berhak mengontrol Container atau membaca file di WorkspaceDO milik orang lain". Pengecekan kepemilikan (owner_sub & ACL seperti yang sudah Anda terapkan rapi di vzdesk) wajib dijaga di setiap route Worker dan Durable Object.
+Keamanan Runtime di Dalam Container IDE:
+Di Cloud IDE, user memang diberi akses terminal & eksekusi kode. Serangan paling sering di sini adalah mencoba keluar dari sandbox, melakukan SSRF ke jaringan internal, atau mencuri secret.
+Aturan wajib Cloudflare Sandbox/Containers: Jangan pernah memasukkan secret aplikasi (GEMINI_API_KEY, kredensial R2/D1, atau secret Auth0) ke dalam environment variable Container—simpan secret hanya di Worker, dan gunakan mekanisme intercept/filter egress outbound di Worker bila Container perlu mengakses API luar.
+Allowed Callback / Logout URLs yang Ketat:
+Pastikan di Auth0 Dashboard bagian Allowed Callback URLs / Web Origins hanya berisi URL spesifik seperti https://ai.unul.dev/callback (hindari wildcard terlalu luas, dan jangan pernah memasukkan *.unul.app ke whitelist Auth0 agar preview buatan user tidak bisa memicu login/token hijacking).
+3. Kesimpulan Praktis soal Auth0
+Tetap gunakan Auth0 (accounts.vz.gay) adalah pilihan yang tepat dan aman—Anda tidak perlu menggantinya sekarang dengan auth buatan sendiri jika prioritas utamanya ketenangan soal keamanan kredensial.
+Saran sebelumnya soal "membuat verifier JWT berbasis standar OIDC/JWKS di Worker" bukan berarti Anda harus meninggalkan Auth0, melainkan supaya kode Worker tetap bersih dan portabel: selama masih di bawah 25K MAU Anda nyaman memakai Auth0, dan jika suatu hari tembus >25K MAU, Anda bebas memilih apakah ingin upgrade ke Auth0 berbayar (sekaligus membuka Bot Detection, Breached Password Detection, & Organizations B2B) atau berpindah IdP tanpa perlu merombak kode Worker & Durable Objects Anda.
+. Peta Besar Ekosistem An… coba telusuri repo saya yang lainnya di github.com/nabhan-rp/vz* karena semuanya sudah publik dan mengenai tun dan sfu juga sudah saya terapkan di vzrtc rtc.vz.gay buat layanan talk 1:1, meet 100+ orang, dan podcast seperti twiter space
+
+Sedang menelusuri sisa repo vz* (vzapp, vzads, vzsupport, vzai-landingpage, vzforum), unulai, serta detail implementasi SFU & TURN di vzrtc/cloudflare/ untuk melengkapi pemetaan ekosistemnya. Saya tunggu sebentar hingga selesai.
+
+Justru dari penelusuran sisa repo vz*, unulai, dan isi cloudflare/ di vzrtc barulah terlihat gambaran lengkapnya—ada 3 temuan besar yang membuat pembangunan Theia Cloud IDE (unul-cloud-ide / unul.dev) di akun Cloudflare Anda menjadi jauh lebih mudah:
+
+1. Temuan Emas di vzforum: Anda Sudah Punya Pola Zero-Credential Container Gateway!
+
+Di vzforum/README.md dan wrangler.jsonc, Anda sudah menerapkan 4 pola produksi Cloudflare Containers yang persis dibutuhkan oleh Cloud IDE Theia:
+
+interceptOutboundHttp → ResourceGateway (http://cf-bindings.internal/{d1,r2,kv,email}): Di vzforum, proses PHP di dalam Container memanggil http://cf-bindings.internal/..., lalu Durable Object mencegat request tersebut dan meneruskannya ke ResourceGateway (WorkerEntrypoint)—tanpa menaruh satu pun API token atau R2 secret key di dalam Container.
+Penerapan di Theia IDE: Pakai persis pola ini agar Node.js backend Theia, Git CLI, maupun @theia/ai di dalam Container bisa membaca/menulis ke Cloudflare Artifacts, R2, D1, dan Workers AI secara aman tanpa pernah membocorkan GEMINI_API_KEY atau kredensial storage ke environment variable Container!
+Edge R2 Asset Proxy + Guest Edge Cache + Smart Cron (scheduled()):
+Sama seperti /assets/* Flarum yang disajikan dari R2 tanpa membangunkan FlarumContainer, seluruh bundle frontend Theia (lib/frontend) disajikan dari Static Assets/R2 tanpa menyentuh Container.
+Pola scheduled() yang mengecek antrean D1 terlebih dahulu sebelum memutuskan membangunkan Container sangat ideal untuk pekerjaan background IDE (pembersihan snapshot, re-indexing, dll.).
+2. Temuan Emas di vzrtc (rtc.vz.gay): SFU + TURN + RBAC + Waiting Room + E2EE Sudah Jadi!
+
+Tadi saat menyebut tun dan sfu, rupanya Anda juga merujuk ke Cloudflare TURN (TURN_SERVICE_ID) + Calls SFU (CALLS_APP_ID) yang sudah lengkap di vzrtc/cloudflare/worker-rtc.ts & durable-objects.ts:
+
+3 Hibernatable DO Siap Pakai (TalkSignalingDO, ConferenceRoomDO, CastStageDO):
+Pair Programming 1:1 (TalkSignalingDO) + Meet 100+ orang (ConferenceRoomDO) bisa langsung disematkan menjadi panel voice/video/screen-share bawaan di sidebar Theia.
+Live Coding Stage ala Twitter Space (CastStageDO dengan role speaker / listener + Hand-Raise + Polling/Quiz + Q&A): Sangat cocok untuk live coding workshop / coding bootcamp di mana ratusan peserta hanya menyimak (listener), lalu moderator bisa mengangkat peserta tertentu jadi speaker atau collaborator.
+Waiting Room & RBAC (waiting-knock, admit-guest, deny-guest) + E2EE Key Relay (e2eePublicKeyJwk) + Ephemeral R2 Chat Cleanup (room/ephemeral/): Anda sudah punya mekanisme ketuk pintu (waiting room) sebelum tamu diizinkan masuk oleh host/moderator, plus pertukaran kunci E2EE ECDH dan auto-hapus file chat sementara di R2 saat sesi berakhir. Di Cloud IDE, fitur ini bisa dipakai untuk mengontrol siapa yang boleh mengintip kode atau berbagi file .env sementara secara terenkripsi antar kolaborator!
+3. Koneksi ke unulai, vzsupport, vzapp, vzads, & vzai-landingpage
+unulai (ENKI_DB, ENKI_KV, ENKI_R2): Dari unulai/metadata.json, terlihat Anda sedang mengembangkan ekosistem bahasa pemrograman UNUL (berbasis C Enki Engine, OTIM/SNUL UI, dan database Imah)—itu menjawab kenapa sebelumnya Anda menanyakan dukungan GCC & LLVM serta domain unul.dev / unul.app!
+Dengan Opsi B/C (Decoupled Theia browser + Container standard-1 / standard-2), Docker image Theia Anda di GitHub Actions bisa langsung mem-bake gcc/clang + toolchain UNUL / C Enki Engine + ekstensi VS Code (TextMate grammar & Language Server kustom UNUL) langsung di dalam image. Hasil web/app dari IDE-nya langsung ter-preview di *.unul.app.
+vzsupport (support.vz.gay): Sudah membuktikan pemisahan auth yang tepat seperti yang kita bahas: Cloudflare Access JWT untuk konsol teknisi/admin internal + Turnstile untuk endpoint publik POST /api/public/tickets (bisa langsung dipakai sebagai endpoint laporan penyalahgunaan preview *.unul.app).
+vzapp (app.vz.gay, play.vz.gay) & vzai-landingpage (ai.vz.gay): Menjadi gerbang navigasi hub ke ai.unul.dev / ide.unul.dev.
+vzads (ads.vz.gay): Bila nanti paket IDE gratis (mis. tier browser-only) didukung iklan ekosistem VZ, tetap tampilkan widget iklan hanya di dashboard hub atau panel non-eksekusi di unul.dev, jangan di dalam domain preview *.unul.app agar skrip preview user dan skrip iklan tidak saling bercampur Origin.
+Ringkasan Eksekusi: Anda Tinggal Merangkai, Tidak Mulai dari Nol
+
+Kalau melihat seluruh repo di github.com/nabhan-rp:
+
+Pola Zero-Credential Container ↔ D1/R2/KV (interceptOutboundHttp) sudah ada di vzforum.
+Pola Modular Container Split (lite/basic/standard-1/standard-2) + Queues sudah ada di vzconvert.
+Pola Hibernatable Collaborative DO + 3-Tier Chunking + CoW Delta sudah ada di vzdesk.
+Pola Calls SFU + TURN + Waiting Room + Stage/Collab RBAC + E2EE sudah ada di vzrtc.
+Pola 6-Digit Multiplayer Join Code + Bundle Hosting + Whitelist Anti-Phishing sudah ada di vzgames.
+Pola Wildcard Tenant Proxy + Cloudflare for SaaS (cname.jajanserver.web.id) sudah ada di vzbuilder.
+Pola Lockdown workers_dev = false + Turnstile + Access Console sudah ada di vzmenfess / vzgreen / vzsupport.
+
+Jika Anda siap mulai membangun di /home/nabhanrp/_project/unul-cloud-ide, langkah berikutnya yang paling praktis adalah menentukan apakah proyek ini akan difokuskan sebagai UNUL + C/C++ (gcc/clang) + Multi-language Theia Cloud IDE (memakai ai.unul.dev + *.unul.app) atau VZ Code Studio umum, lalu kita bisa susun kerangka wrangler.jsonc, Dockerfile Theia + toolchain, dan IdeWorkspaceDO (gabungan pola vzdesk + vzforum).
+
+Jadi kombinasi ai.unul.de… subdomain yg buat ide bukan itu karena https://ai.unul.dev dan https://unul.dev sudah ada kontenya
+
+Siap, dicatat—berarti unul.dev dan ai.unul.dev tetap dibiarkan utuh untuk kontennya yang sudah ada (seperti portal/dokumentasi unulai), tidak disentuh.
+
+Untuk Cloud IDE-nya, Anda tinggal memakai subdomain khusus yang masih tingkat 1 di bawah unul.dev agar tetap masuk cakupan Universal SSL gratis, misalnya:
+
+ide.unul.dev (atau code.unul.dev / studio.unul.dev) → Theia IDE + Auth + API Gateway
+*.unul.app (https://<port>-<sandbox-id>-<token>.unul.app) → Wildcard Preview Sandbox
+Catatan Praktis Konfigurasinya
+Route Spesifik di wrangler.toml / wrangler.jsonc: Gunakan pattern spesifik ide.unul.dev/* (jangan *.unul.dev/*) supaya traffic unul.dev dan ai.unul.dev tidak terganggu:
+toml
+routes = [
+  { pattern = "ide.unul.dev/*", zone_name = "unul.dev" },
+  { pattern = "*.unul.app/*", zone_name = "unul.app" }
+]
+(Atau bisa pakai custom_domain = true khusus untuk ide.unul.dev, sedangkan *.unul.app/* tetap memakai routes zona unul.app karena wildcard tidak didukung oleh custom_domain.)
+Auth0 (accounts.vz.gay) & ALLOWED_ORIGINS: Whitelist hanya https://ide.unul.dev (atau subdomain pilihan Anda) pada Allowed Callback URLs / Web Origins di Auth0, dan tetap kecualikan *.unul.app sepenuhnya.
+
+Kalau Anda sudah menentukan subdomain IDE-nya (misal ide.unul.dev atau code.unul.dev) dan ingin mulai menyusun kerangka awalnya di /home/nabhanrp/_project/unul-cloud-ide, kabari saja—kita bisa langsung buatkan struktur project Theia + Worker + Durable Object + Container-nya.
+
+Pada vzdesk dan vzrtc, te… tetepi jika tidak pakai/tidak butuh itu, bagaimana?
+
+Kalau Anda tetap ingin mempertahankan AUTH0_AUDIENCE = "" (tanpa mendaftarkan Custom API di Auth0 Dashboard, persis seperti di vzdesk dan vzrtc), itu tetap sangat bisa aman dan bebas 429—asalkan verifikasi /userinfo tidak dijalankan di setiap request IDE atau setiap pesan WebSocket.
+
+Menariknya, fondasi solusinya sudah pernah Anda tulis sendiri di vzrtc dan vzdesk. Tinggal gabungkan dua pola ini:
+
+1. Pola vzrtc: Cache /userinfo dengan Key SHA-256(token) + TTL Pendek
+
+Di vzrtc/cloudflare/worker-rtc.ts, Anda sudah menerapkan caching hasil /userinfo di RTC_CACHE_KV dengan key SHA-256 dari bearer token (KV_AUTH0_TTL_SEC = 300).
+
+Untuk beban Cloud IDE yang jauh lebih ramai:
+
+Lapis L1 (Workers Cache API / caches.default) + Lapis L2 (KV): Simpan hasil /userinfo yang sudah di-hash (SHA-256(token)) selama 60–300 detik. Dengan begitu, jika user membuka 20 file sekaligus saat startup Theia, Auth0 /userinfo hanya dipanggil 1 kali, bukan 20 kali.
+Jangan pernah memakai token mentah sebagai key KV, tetap pakai SHA-256(token) seperti di vzrtc.
+Konsekuensi kecil: Jika akun user di-ban atau logout paksa di Auth0, cache masih berlaku sampai TTL habis (maks 5 menit), kecuali endpoint logout Anda ikut menghapus key SHA-256 tersebut dari KV.
+2. Pola vzdesk (PendingRoomTicket) + Signed Edge Session (__Host-)
+
+Untuk WebSocket Theia (/services/*), edit file cepat, dan preview port di *.unul.app, jangan mengandalkan Auth0 token di setiap koneksi ulang WebSocket:
+
+Verifikasi 1× saat masuk IDE: Saat user pertama kali membuka ide.unul.dev dan login, Worker memverifikasi opaque token ke /userinfo (atau hit cache KV) satu kali saja.
+Terbitkan Tiket / Cookie Lokal Worker (HMAC-SHA256):
+Untuk HTTP API & upload file: Worker menerbitkan cookie sesi bertanda tangan HMAC-SHA256 (__Host-ide_session, HttpOnly; Secure; SameSite=Lax, TTL misalnya 15–30 menit).
+Untuk WebSocket Theia: Worker meminta tiket sekali pakai ke IdeWorkspaceDO (persis pola PendingRoomTicket di vzdesk/cloudflare/durable-object.ts), lalu setelah upgrade WebSocket berhasil, identitas user disimpan di serializeAttachment().
+Hasilnya: Selama sesi ngoding berlangsung (ratusan kali save, terminal PTY, LSP, kolaborasi), Worker memverifikasi HMAC secara lokal di edge (0 ms, 0 request ke Auth0, 0 risiko 429).
+Catatan Penting yang Tetap Harus Dihindari
+Jangan kirim ID Token sebagai Bearer ke API backend hanya karena bentuknya sudah JWT. Menurut standar OAuth/Auth0, ID Token hanya untuk membaca profil di frontend, bukan untuk otorisasi API. Jika tetap tanpa AUTH0_AUDIENCE, kombinasi Opaque Access Token + Cache SHA-256 /userinfo + HMAC Edge Session/DO Ticket adalah cara yang paling bersih.
+Kapan baru butuh AUTH0_AUDIENCE? Hanya jika nanti Anda ingin memanfaatkan fitur RBAC permissions / scopes langsung di dalam token Auth0 atau ingin verifikasi JWT murni tanpa menyimpan/mengelola secret HMAC sesi sendiri di Worker. Jika belum butuh itu, pola di atas sudah cukup matang untuk produksi.
+Ringkasan Eksekusi: Anda … atau sebelum ke ide, aku perlu membangun vz api/vz platforms dan vz dashboard my accounst dulu ya? soalnya itu masih coming soon, bisa dilihat di https://vz.gay/services
+
+Setelah saya cek isi katalognya di vz.gay/src/data/services.ts, jawaban jujurnya: tidak perlu menunggu myaccount.vz.gay, platform.vz.gay, dan cloud.vz.gay selesai 100% dulu sebelum mulai membuat Cloud IDE—tetapi membangun versi tipis (MVP) dari myaccount + platform terlebih dahulu akan membuat Cloud IDE Anda jauh lebih rapi dan tidak perlu refactor dua kali.
+
+Berikut alasan teknisnya berdasarkan apa yang sudah ada di vz.gay/services:
+
+1. Kenapa Tidak Perlu Menunggu Selesai Penuh?
+Untuk Login User (myaccount.vz.gay): Cloud IDE tidak bergantung pada myaccount.vz.gay untuk autentikasi, karena seluruh ekosistem Anda sudah memakai accounts.vz.gay (Auth0) sebagai identity provider tunggal.
+Untuk Komunikasi Antar-Layanan (platform.vz.gay): Di dalam Account Cloudflare yang sama, Cloud IDE Anda tidak butuh gateway REST publik platform.vz.gay untuk berbicara dengan vzdesk, vzconvert, vzrtc, atau vzmail—cukup pakai Service Binding ([[services]]) internal (0 ms, gratis subrequest) seperti yang sudah Anda terapkan.
+2. Bagian Mana dari myaccount & platform yang Justru Sangat Membantu Jika Dibuat Tipis Duluan?
+
+Daripada membangun seluruh fitur portalnya sekaligus, ada 3 komponen kecil dari myaccount.vz.gay dan platform.vz.gay yang kalau dibuat lebih dulu akan langsung menjadi "tulang punggung" Cloud IDE:
+
+Manajemen API Key / Personal Access Token (PAT) di myaccount.vz.gay: Di Cloud IDE nanti, user akan butuh token untuk:
+Melakukan git push / clone ke repo internal (Cloudflare Artifacts) dari terminal Container.
+Memakai SDK/API ekosistem vz.gay langsung dari kode yang mereka tulis di dalam IDE.
+Satu Endpoint AI Terpusat (platform.vz.gay/v1/ai/responses): Di vz.gay/src/data/services.ts, Anda sudah merancang route platform.vz.gay/v1/ai/responses! Kalau endpoint ini dibuat duluan (hanya 1 Worker tipis yang mengecek token/kuota lalu meneruskan ke Workers AI atau Gemini API), maka:
+Container Cloud IDE (@theia/ai), vzdesk, vzconvert, hingga script buatan user di IDE cukup memanggil satu endpoint standar ini—tanpa menaruh GEMINI_API_KEY di dalam Container.
+Kontrol Kuota & Usage Terpusat (myaccount.vz.gay): Cloudflare Containers & AI berbayar per pemakaian. Punya 1 D1 kecil untuk mencatat kuota menit Container, batas AI token, dan status tier user lintas layanan akan menyelamatkan tagihan Workers Paid Anda saat Cloud IDE dibuka untuk publik.
+3. Urutan Paling Strategis (Tanpa Terjebak Over-Engineering)
+
+Jika ingin melangkah paling efisien, urutannya seperti ini:
+
+Tahap 1 — MVP myaccount.vz.gay + Core platform.vz.gay/v1/ai/responses (Ringan, 1–2 hari kerja):
+Buat Worker vzmyaccount (pakai Auth0 accounts.vz.gay yang sudah ada) untuk menampilkan profil, daftar layanan aktif user, dan generator API Key (vz_live_...) di D1 (MYACCOUNT_DB).
+Buat gateway tipis platform.vz.gay dengan 1–2 endpoint awal (/v1/ai/responses dan bridge ke /v1/convert/jobs) yang memvalidasi API Key dari MYACCOUNT_DB.
+Bonus: Link myaccount.vz.gay yang sudah telanjur tertanam di hampir semua wrangler.toml dan navbar vz.gay Anda langsung hidup!
+Tahap 2 — Bangun Theia Cloud IDE (ide.unul.dev + *.unul.app):
+Langsung sambungkan IDE ke platform.vz.gay/v1/ai/responses untuk AI Copilot (@theia/ai), myaccount PAT untuk Git/Artifacts, serta Service Binding ke vzconvert & vzrtc.
+Sekaligus, proyek IDE inilah yang nantinya bisa menjadi produk nyata pertama di bawah payung cloud.vz.gay (VZ Cloud, yang saat ini masih Coming Soon) di katalog vz.gay/services.
+Tahap 3 — Lengkapi dev.vz.gay & Billing (vzpay):
+Setelah IDE dan endpoint platform.vz.gay benar-benar teruji dipakai oleh IDE Anda sendiri, baru tulis dokumentasi OpenAPI-nya di dev.vz.gay dan integrasikan upgrade paket ke pay.vz.gay.
+
+Jadi intinya: jangan tunggu platform.vz.gay & myaccount.vz.gay jadi raksasa dulu—cukup buat versi minimalisnya (profil + API Key + kuota + endpoint AI gateway), lalu langsung bangun Cloud IDE-nya supaya tidak kehilangan momentum.
+
+Tahap 1 — MVP myaccount.v… tetapi itu baru 30/59 (kalau ga saalah) layanan VZ gay yang sudah dibuat, belum semuanya, sedangkan unul.dev dan unul.app sebenrnya bentuknya ekpansi karena beda domain wkwk, meski itu repo nya juga ada di akun github saya juga yang unulai
+
+Justru karena sudah ada ~30 layanan yang live sementara sisanya masih bertahap, jangan biarkan Cloud IDE tersandera oleh target menyelesaikan semua ~59/60 layanan vz.gay lebih dulu.
+
+Melihat posisi unul.dev / unul.app sebagai ekspansi brand di domain terpisah, ada beberapa poin strategis yang membuat langkah Anda tetap ringan dan tidak memecah fokus:
+
+1. Keuntungan Domain Ekspansi (unul.dev & unul.app) untuk Cloud IDE
+
+Secara produk, menempatkan Cloud IDE di ide.unul.dev + *.unul.app justru menguntungkan secara teknis dan adopsi:
+
+Aman untuk lingkungan kampus/kantor/B2B: Beberapa jaringan institusi atau filter DNS korporat sering terlalu agresif memblokir TLD tertentu. Memakai .dev dan .app membuat produk IDE Anda lebih mudah diakses di lingkungan developer/pendidikan tanpa gesekan, namun tetap bisa memakai infrastruktur Cloudflare Account & Auth0 (accounts.vz.gay) yang sama di belakang layar.
+Mandiri tapi tetap satu "mesin": Di depan mata user, ide.unul.dev tampil bersih sebagai IDE (untuk UNUL maupun multi-bahasa), sementara di belakang layar Anda bebas menyambungkannya lewat Cloudflare Service Binding ([[services]]) ke layanan vz.gay yang sudah live (seperti vzconvert atau vzrtc) kapan pun Anda mau.
+2. Jangan Tunggu myaccount / platform — Mulai dari Produk Intinya Dulu
+
+Kalau Anda belum ingin membangun myaccount.vz.gay atau platform.vz.gay sekarang, unul-cloud-ide tetap bisa jalan 100% secara mandiri:
+
+Auth: Langsung pakai accounts.vz.gay (Auth0) yang sudah aktif.
+Kuota & API Key internal IDE: Cukup buat tabel users & api_keys kecil di IDE_DB (D1 milik proyek ini sendiri). Nanti jika myaccount.vz.gay & platform.vz.gay sudah dibangun, tabel atau endpoint-nya tinggal disatukan lewat Service Binding.
+Sisa ~29 layanan vz.gay yang belum jadi: Tidak perlu ditunggu, karena justru setelah Cloud IDE ini berjalan, Anda bisa memakai layanan yang sudah live (vzdesk, vzconvert, vzrtc, vzbuilder, vzcodeplace) sesuai kebutuhan nyata, bukan menebak-nebak dari awal.
+3. Jadi, Mana yang Lebih Masuk Akal Dikerjakan Sekarang?
+Kalau fokus jangka pendek Anda adalah membangun unul-cloud-ide (ide.unul.dev + *.unul.app): Langsung bangun MVP IDE-nya secara mandiri di repo /home/nabhanrp/_project/unul-cloud-ide (Worker + IdeWorkspaceDO + R2 + Artifacts + Container Theia) tanpa menunggu myaccount.vz.gay atau platform.vz.gay.
+Kalau fokus Anda merapikan ekosistem vz.gay terlebih dahulu: Buat MVP myaccount.vz.gay saja sebagai pusat profil + kuota + API Key lintas 30 layanan yang sudah live, baru kemudian jadikan unul-cloud-ide sebagai pengguna pertamanya.
+
+Keduanya sama-sama valid—tinggal pilih mana yang paling cepat memberi hasil nyata untuk Anda pakai atau rilis duluan. Jika mau langsung mulai menyusun arsitektur & kerangka kode di /home/nabhanrp/_project/unul-cloud-ide, beri tahu saja target awalnya (misalnya fokus ke Theia + UNUL/GCC/LLVM atau Theia Web/Node/Python ringan terlebih dahulu).
+
+termasuk di https://vz.gay/services ada nurdb.vz.gay yang itu benar-benar coming soon (belum coba cari/kulik ataupun tanya2 ke AI)
+
+Padahal setelah saya baca cetak biru nurdb.vz.gay di vz.gay/src/data/services.ts, rancangan NurDB Anda itu justru salah satu ide yang paling "Cloudflare-native" di seluruh katalog vz.gay—bahkan bisa dibangun 100% tanpa VPS di atas Workers Paid + Durable Objects SQLite + R2 + Wasm + Dynamic Workers!
+
+Berikut bedah teknis bagaimana setiap komponen di cetak biru NurDB Anda bisa diwujudkan secara nyata (dan cara menyambungkannya ke Theia Cloud IDE):
+
+1. Kenapa NurDB Cocok Sekali di Cloudflare Workers Paid?
+Fitur di Cetak Biru services.ts Anda	Padanan Native di Cloudflare Workers Paid	Catatan Teknis Penting
+Multi-Vault Isolation ([vault-id]-nurdb.vz.gay)	1 Vault = 1 NurVaultDO (Durable Object + SQLite)	Domain Anda [vault-id]-nurdb.vz.gay sudah 1 tingkat (aman di Universal SSL gratis!). Tiap DO punya hingga 10 GB SQLite terisolasi per vault.
+Multi-Model (JSON Schema-on-Read + Relasional)	SQLite JSONB / json_extract + Generated Columns di dalam NurVaultDO	Anda tidak perlu bikin database engine dari nol; SQLite di dalam DO mendukung tabel relasional penuh sekaligus indexing kolom JSON secara native.
+Auto-Expire TTL Ephemeral Micro-DBs	ctx.storage.setAlarm(expiresAt) di NurVaultDO	Begitu TTL habis, alarm() mengeksekusi deleteAll() + hapus objek R2 terkait—0 Cron server, bersih otomatis.
+Instant CoW Branching (<50 ms)	Logika Overlay Branch / Delta (cowDeltaEngine.ts dari vzdesk) + DO PITR Bookmarks (getCurrentBookmark())	Untuk branch instan <50 ms, vault branch cukup menyimpan pointer ke parent_vault + parent_version dan hanya menulis delta/baris yang berubah di SQLite DO branch baru (tanpa meng-copy seluruh database!). DO SQLite juga punya getCurrentBookmark() / getBookmarkForTime() (retensi 30 hari).
+Bundel Portabel .nur (Data + UI + Logic)	R2 Object Storage + Dynamic Workers (worker_loaders)	File .nur bisa berupa arsip .zip/.zstd berisi snapshot SQLite/JSON, skema UI (Portals/Canvas), dan skrip JS/TS untuk Flows (Triggers). Trigger di-load aman di Dynamic Worker terisolasi (globalOutbound terkontrol).
+Phase 3: Polymorphic Query Engine (C/Rust/LLVM)	WebAssembly (.wasm) di dalam NurVaultDO Worker	Compiler Rust atau C/C++ (LLVM) yang di-build dengan wasm-opt bisa dijalankan langsung di isolate Worker/DO! Batasan penting: total memori JS + Wasm linear memory maks 128 MB per isolate, dan wajib single-threaded (tanpa atomics/shared-memory Wasm).
+
+(Catatan jujur soal Phase 3 "Custom Dictionary / Tokenizer": mengompilasi parser/tokenizer C/Rust ke .wasm di Worker sangat keren untuk isolasi dialek query per-tenant dan anti-SQL-injection di tingkat parser, tetapi proteksi kebocoran data tetap harus mengandalkan parameterized query + WebCrypto AES-GCM + AuthZ per-vault, jangan bertumpu pada obfuscation token saja.)
+
+2. Reusing Aset vzdesk untuk NURDB Studio
+
+Di cetak biru Anda tertulis 6 modul NURDB Studio: Grids (Tables) · Synapse (Relations) · Lenses (Queries) · Portals (Forms) · Canvas (Reports) · Flows (Triggers)
+
+Menariknya, sebagian besar UI-nya sudah punya "saudara kembar" di vzdesk:
+
+Grids → adaptasi engine tabel sheets.vz.gay
+Synapse → adaptasi kanvas node/relasi flowcharts.vz.gay
+Portals → adaptasi forms.vz.gay
+Canvas → adaptasi metrics.vz.gay / press.vz.gay
+
+Jadi nanti saat Anda menggarap nurdb.vz.gay, Anda tidak perlu mendesain UI Studio-nya dari nol.
+
+3. Bagaimana NurDB + Theia Cloud IDE Saling Memperkuat?
+
+Justru kalau Anda membangun Theia Cloud IDE (ide.unul.dev + *.unul.app) lebih dulu, ada dua manfaat langsung bagi NurDB:
+
+Workbench untuk Compile Engine NurDB (C/Rust/LLVM → .wasm): Karena Theia Container Anda akan dibekali GCC/LLVM (clang) atau Rust, Anda bisa membangun dan menguji compiler parser C/Rust NurDB (maupun C Enki Engine milik UNUL) langsung dari Cloud IDE Anda sendiri.
+Fitur "Ephemeral Preview DB" di Cloud IDE: Ketika developer menjalankan preview branch aplikasi mereka di https://3000-ws123.unul.app, Cloud IDE bisa otomatis mem-fork 1 ephemeral .nur vault (dengan TTL 2 jam via setAlarm) sebagai database preview instan—mirip konsep Neon/Supabase branching tapi berjalan di atas Durable Objects Anda sendiri.
+Domain Anda [vault-id]-nu… ataukah perlu 1 domain terpisah untuk nurdb seperti unul app? aku juga belum klaim domain .tech gratis bawaan github edu, dan sudah klaim azure edu + courses nya, seperti nurdb.tech? karena unul.dev itu dari name.com dan unul.app dari cloudflare harga $1  karena langganan workers paid pertamakali. selain itu 4 domain2 lain (total 13-15 domains di dash cloudflare) yang digunakan sudah ada di nabhan-rp/vzbuilder builder.vz.gay
+
+Ada dua hal penting dari yang baru Anda sebutkan—pertama soal domain .tech GitHub Edu untuk NurDB, dan kedua soal aset Azure Edu yang ternyata bisa jadi "mesin booster" raksasa untuk Cloud IDE Anda.
+
+1. Perlu Domain Terpisah untuk NurDB (nurdb.tech) atau Pakai Domain yang Ada?
+
+Kapan NurDB butuh domain terpisah vs tidak:
+
+Jika NurDB hanya melayani REST/JSON API (https://nurdb.vz.gay/v1/[vault-id] atau [vault-id]-nurdb.vz.gay), ia tidak merender HTML/JS bebas di browser, sehingga risikonya jauh lebih rendah daripada *.unul.app dan tidak wajib domain terpisah.
+Tetapi karena di cetak biru Anda NurDB punya fitur Portals (Forms) dan Canvas (Reports) yang nantinya bisa dipublikasikan dan dibuka langsung di browser user, memisahkannya ke domain tersendiri memang lebih aman (sama seperti Anda memisahkan domain di vzbuilder: kopi.pw, orgz.top, kaca.blog, jajanan.online).
+
+Peringatan soal domain .tech Gratis dari GitHub Student Developer Pack:
+
+Gratis hanya tahun ke-1, dan setelah itu masuk tarif normal registry .tech yang tergolong mahal (umumnya ~$45–$50/tahun tergantung registrar, dan biasanya auto-renew aktif secara default saat klaim).
+Risiko untuk URL Database: Kalau nantinya banyak proyek user sudah menanam https://<vault-id>.nurdb.tech di kode aplikasi mereka, tahun depan Anda akan "tersandera" harus memperpanjang .tech yang mahal agar koneksi database tidak putus.
+Saran praktis:
+Pakai domain .tech gratis GitHub Edu itu untuk landing/eksperimen/demo sementara (atau unul.tech sebagai mirror/showcase), jangan jadikan URL inti database jangka panjang kecuali Anda memang siap bayar renewal-nya di tahun ke-2.
+Untuk endpoint multi-tenant *.<domain> NurDB yang butuh perpanjangan murah jangka panjang, lebih aman memakai salah satu dari 13–15 domain yang sudah Anda punya di dashboard Cloudflare (seperti pola jajanserver.web.id / kopi.pw / orgz.top di vzbuilder), atau subdomain 1 tingkat [vault-id]-nurdb.vz.gay jika belum butuh isolasi domain penuh. (Catatan: meskipun promo .tech berasal dari registrar partner GitHub Edu, nameserver-nya tetap bisa langsung diarahkan ke Cloudflare DNS Free agar tetap dapat *.nurdb.tech Universal SSL gratis.)
+2. Senjata Rahasia yang Sudah Anda Pegang: Azure Edu + Cloudflare Workers Paid
+
+Fakta bahwa Anda sudah mengklaim Azure for Students (\$100 credit) (dan sudah pernah menguji pola hybrid di vzconvert/SYNC_CONTRACT.md) sangat menguntungkan untuk Theia Cloud IDE!
+
+Lihat perbandingan jatah gratis bulanannya saat Azure Container Apps (Consumption Plan, minReplicas: 0) dipadukan dengan Cloudflare Containers (Workers Paid \$5/bln):
+
+Aspek	Cloudflare Containers (Included di Workers Paid \$5/bln)	Azure Container Apps (Consumption Free Grant per Bulan + \$100 Edu Credit)
+Jatah Compute Gratis / Bulan	22.500 vCPU-detik (375 vCPU-menit) & 90.000 GiB-detik (25 GiB-jam)	180.000 vCPU-detik & 360.000 GiB-detik + 2 juta HTTP request (selama minReplicas: 0!)
+Cold Start	Sangat cepat (~1–3 detik dekat edge)	Agak lebih lambat (~3–10 detik)
+Maks Spec per Instance	Hingga 4 vCPU, 12 GiB RAM, 20 GB disk (standard-4)	Maks 2 vCPU, 4 GiB RAM di Consumption Plan (lebih besar bisa pakai kredit \$100)
+Komunikasi ke D1/R2/Artifacts	$0 egress & latensi lokal Cloudflare (interceptOutboundHttp)	Lewat internet publik / Cloudflare Tunnel
+
+Arsitektur Gabungan yang Sangat Hemat untuk Cloud IDE Anda:
+
+Lapis Edge & Session (ide.unul.dev + *.unul.app): Tetap 100% di Cloudflare Workers + DO (IdeWorkspaceDO) + R2 + Artifacts (selalu cepat, \$0 idle).
+Container Harian / Interaktif (Theia Terminal + UNUL / C / JS / Python): Jalankan di Cloudflare Containers (basic / standard-1) karena cold start-nya singkat dan tersambung langsung ke R2/Artifacts tanpa egress.
+Offload Pekerjaan Berat / Fallback (Build GCC/LLVM raksasa, Compile multi-file berat, atau ketika kuota gratis Cloudflare Containers hampir penuh): Arahkan Worker lewat pola Hybrid Circuit Breaker (vzconvert) atau Cloudflare Tunnel (cloudflared) + Workers VPC ke Azure Container Apps (minReplicas: 0) milik Azure Edu Anda!
+Aturan wajib hemat Azure Edu: Pastikan minReplicas selalu 0 (jangan nyalakan VM/Container 24/7) agar beban ringan habis di jatah gratis bulanan 180.000 vCPU-detik Azure terlebih dahulu sebelum menyentuh kredit \$100-nya, plus manfaatkan GitHub Education Pro untuk kuota runner GitHub Actions yang lebih besar saat mem-build Docker image Theia!
+agar beban ringan habis d… jatah gratis itu karena azure edu atau memang gratis?
+
+Jatah 180.000 vCPU-detik, 360.000 GiB-detik, dan 2 juta request per bulan di Azure Container Apps (Consumption plan) itu memang gratis bawaan layanan Azure (Always Free per subscription)—bukan eksklusif karena Azure Edu saja.
+
+Namun, ada 3 detail penting cara kerjanya di akun Azure for Students (Azure Edu) supaya Anda tidak kaget di tengah jalan:
+
+1. Selama Subscription Azure Edu Aktif (12 Bulan & Kredit \$100 Masih Ada)
+Jatah gratis bulanan Azure Container Apps (Consumption plan) otomatis dipotong lebih dulu setiap bulan tanpa menyentuh kredit \$100 Anda.
+Kredit \$100 dari Azure Edu baru ikut terpakai apabila:
+Pemakaian compute Container Apps melewati 180.000 vCPU-detik / 360.000 GiB-detik / 2 juta request dalam sebulan,
+Anda memilih Dedicated plan (bukan Consumption), atau
+Anda memakai komponen pendukung lain (seperti Azure Container Registry / ACR, storage, Log Analytics, atau network egress keluar dari Azure).
+(Tips hemat kredit \$100: simpan Docker image Theia Anda di GitHub Container Registry (ghcr.io) atau Docker Hub public daripada membuat Azure Container Registry berbayar harian.)
+2. Apa yang Terjadi Setelah 12 Bulan atau Jika Kredit \$100 Habis?
+Di sini bedanya Azure for Students dengan Pay-As-You-Go (PAYG):
+Meskipun Container Apps masuk kategori Always Free, sistem pembungkus langganan Azure for Students otomatis me-nonaktifkan (disable) seluruh subscription begitu masa 12 bulan berakhir atau kredit \$100 habis (untuk melindungi mahasiswa dari tagihan tak terduga).
+Begitu subscription disabled, Container Apps ikut berhenti—sampai Anda:
+Memperpanjang (renew) Azure for Students untuk 12 bulan berikutnya (jika masih berstatus mahasiswa aktif, dapat kredit \$100 baru lagi), atau
+Meng-upgrade subscription ke Pay-As-You-Go (setelah jadi PAYG, jatah gratis bulanan 180.000 vCPU-detik Container Apps tetap berlaku selamanya tiap bulan; Anda hanya membayar jika lewat batas gratisnya atau memakai resource berbayar lain).
+3. Posisi Strategisnya dibanding Cloudflare Workers Paid (\$5/bln)
+Cloudflare Workers Paid (\$5/bln) tidak punya tanggal kedaluwarsa 12 bulan seperti Azure Edu dan langsung menyatu 0-egress dengan R2, D1, DO, & Artifacts—jadi tetap ideal sebagai rumah utama IDE & Container harian.
+Azure Container Apps (Azure Edu) sangat cocok dijadikan worker cadangan / offload build berat (lewat pola Hybrid Routing seperti vzconvert), sambil memanfaatkan jatah gratis bulanan 180.000 vCPU-detik + kredit \$100 selama masih aktif tanpa menaruh data permanen di disk Azure.
+coba bikin gambaran kasar seperti outline, tree, dan sebagainya untuk UNUL cloud IDE ini, meski di backend kan sama vz.gay, tetapi unul punya branding sendiri
+
+Berikut gambaran kasar lengkap (outline, diagram arsitektur, struktur folder/tree monorepo, rancangan wrangler.jsonc, hingga alur lifecycle) untuk UNUL Cloud IDE.
+
+Prinsip utamanya: 100% branding & UX mandiri milik UNUL (ide.unul.dev + *.unul.app), sementara di belakang layar meminjam pola dan Service Binding dari ekosistem vz.gay pada Account Cloudflare yang sama.
+
+1. Outline Konsep & Pemisahan Brand
+Lapisan	Wajah Publik (Brand UNUL)	Mesin Backend (Shared CF Account vz.gay)
+Domain Utama IDE	ide.unul.dev (tanpa menyentuh unul.dev & ai.unul.dev)	Cloudflare Workers Paid + Workers Static Assets (lib/frontend Theia)
+Domain Preview Sandbox	https://<port>-<ws-id>-<token>.unul.app	Wildcard Route *.unul.app/* (Universal SSL \$0, X-Robots-Tag: noindex)
+Autentikasi	Tombol "Sign in to UNUL Cloud IDE" (tampilan UNUL)	Auth0 (accounts.vz.gay) + SHA-256 KV Cache /userinfo + __Host-unul_ide_session HMAC Cookie
+AI Assistant (@theia/ai)	UNUL Copilot (paham sintaks UNUL, Enki C, OTIM/SNUL, Imah, C/C++, JS/TS)	AI Gateway → Workers AI (qwen2.5-coder-32b-instruct) / Gemini API + AI Search/Vectorize
+Live Collab & Voice/Stage	UNUL Live Session (6-digit code + Waiting Room + Voice/Screen Share)	IdeWorkspaceDO (pola vzdesk + vzgames) + [[services]] ke vzrtc (SFU & TURN)
+Runtime & Compiler	UNUL Enki Engine + GCC/Clang (LLVM) + Node/Bun/Python	Cloudflare Containers (basic/standard-1) + interceptOutboundHttp (vzforum) + opsi offload Azure Container Apps (vzconvert)
+Git & Persistensi	UNUL Workspace Vault & Git Sync	D1 (UNUL_IDE_DB) + DO SQLite (CoW delta) + Cloudflare Artifacts (Git) + R2 (cache node_modules & snapshot)
+2. Diagram Arsitektur Alur Request
+text
+                         [ Browser Developer ]
+                   (Eclipse Theia UI + Monaco + OPFS)
+                       │                        │
+         HTTPS / WSS   │                        │  HTTPS Preview (Isolated Origin)
+      https://ide.unul.dev           https://3000-ws123-tk9x.unul.app
+                       ▼                        ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│             CLOUDFLARE EDGE WORKER (`unul-cloud-ide`)                   │
+│  • Static Assets (`./dist/theia-frontend`, splitChunks < 25 MiB)        │
+│  • Auth Middleware (Auth0 `/userinfo` SHA-256 KV cache + HMAC Cookie)   │
+│  • Turnstile + Rate Limit (anti bot wake-up Container)                  │
+│  • Preview Router (`proxyToSandbox` / Container port forwarder)         │
+│  • ResourceGateway (`http://cf-bindings.internal/*`, 0 secret di VM)    │
+└──────────┬──────────────────────┬───────────────────────┬───────────────┘
+           │                      │                       │
+           ▼                      ▼                       ▼
+┌─────────────────────┐  ┌─────────────────────┐  ┌───────────────────────┐
+│  EDGE STATE & DATA  │  │  IdeWorkspaceDO     │  │  HIDDEN VZ BINDINGS   │
+│  • D1: UNUL_IDE_DB  │  │  (WebSocket Hiber-  │  │  [[services]] ~0 ms:  │
+│  • KV: UNUL_IDE_KV  │  │   nation = $0 idle) │  │  • vzrtc (SFU/TURN)   │
+│  • R2: UNUL_IDE_R2  │  │  • File tree + CRDT │  │  • vzconvert (RPC)    │
+│  • Artifacts (Git)  │  │  • 6-digit JoinCode │  │  • vzmail (Notif)     │
+│  • AI Search + AI   │  │  • Idle Gatekeeper  │  │  • unulai (Docs/RAG)  │
+└─────────────────────┘  └──────────┬──────────┘  └───────────────────────┘
+                                    │ Lazy-Wake (hanya saat butuh PTY / Build / LSP)
+                                    ▼
+              ┌────────────────────────────────────────────┐
+              │       MODULAR CONTAINER COMPUTE            │
+              │  • Tier 0: Dynamic Workers (JS/TS snippet) │
+              │  • Tier 1: `UnulLiteContainer` (basic 1G)  │
+              │  • Tier 2: `UnulFullContainer` (std-1 4G)  │
+              │      └─ Theia Node Backend + OpenVSX Host  │
+              │      └─ GCC / Clang (LLVM) + C Enki Engine │
+              │      └─ LSP (`clangd`, `tsserver`, UNUL)   │
+              │  • Tier 3 (Opsional): Azure Container Apps │
+              │      └─ Offload build berat (`minReplicas=0`)│
+              └────────────────────────────────────────────┘
+3. Struktur Repository / Folder Tree (/home/nabhanrp/_project/unul-cloud-ide)
+text
+unul-cloud-ide/
+├── .github/
+│   └── workflows/
+│       ├── build-theia-containers.yml   # Build Docker image Theia + GCC/LLVM + UNUL di CI (RAM 7GB+ runner)
+│       └── deploy-worker.yml            # Extract lib/frontend -> deploy Workers + Static Assets
+│
+├── packages/                            # Custom Eclipse Theia Extensions (Branding & Integrasi UNUL)
+│   ├── unul-branding/                   # Logo, tema gelap/terang UNUL, welcome page, menu bersih tanpa nama vz.gay
+│   │   ├── src/browser/
+│   │   │   ├── unul-branding-frontend-module.ts
+│   │   │   └── unul-welcome-widget.tsx
+│   │   └── package.json
+│   ├── unul-edge-bridge/                # Override WebSocketConnectionProvider -> arahkan /services ke IdeWorkspaceDO
+│   │   ├── src/browser/
+│   │   │   ├── custom-ws-provider.ts    # Reconnect + Auto-wake banner saat Container tidur
+│   │   │   ├── edge-fs-provider.ts      # FileSystemProvider (OPFS lokal <-> DO SQLite <-> R2)
+│   │   │   └── collab-cursor-service.ts # Live cursors & 6-digit Room Code UI (pola vzdesk + vzgames)
+│   │   └── package.json
+│   ├── unul-language-ext/               # Dukungan bahasa UNUL (C Enki Engine, OTIM/SNUL UI, Imah DB)
+│   │   ├── syntaxes/unul.tmLanguage.json
+│   │   ├── lsp/                         # Language Server UNUL + tombol "Run Enki / Compile GCC/Clang"
+│   │   └── package.json
+│   ├── unul-ai-copilot/                 # Adapter @theia/ai-ide -> Workers AI / Gemini via Edge Worker (0 API key di client)
+│   │   └── src/browser/unul-ai-provider.ts
+│   └── unul-live-huddle/                # Panel sidebar Audio/Video/Screen Share & Stage (via vzrtc SFU/TURN)
+│       └── src/browser/huddle-widget.tsx
+│
+├── apps/
+│   ├── theia-browser/                   # Target build Theia: menghasilkan lib/frontend (Static) & lib/backend (Container)
+│   │   ├── package.json                 # Daftar modul @theia/* + packages/unul-*
+│   │   └── webpack.config.js            # Konfigurasi splitChunks agar semua chunk < 25 MiB (limit Static Assets)
+│   └── portal-shell/                    # Dashboard awal `ide.unul.dev` (daftar workspace, fork template, quota, settings)
+│       └── src/
+│
+├── cloudflare/                          # Seluruh Runtime Edge Cloudflare Workers Paid
+│   ├── worker-ide.ts                    # Entry point Worker: routing `ide.unul.dev` & `*.unul.app`, auth, API
+│   ├── resource-gateway.ts              # WorkerEntrypoint untuk `interceptOutboundHttp` (pola vzforum, 0 secret di Container)
+│   ├── auth/
+│   │   ├── auth0-cache.ts               # Verifikasi `/userinfo` + SHA-256 KV cache (pola vzrtc)
+│   │   └── session-hmac.ts              # Penerbitan `__Host-unul_ide_session` & tiket WS
+│   ├── durable-objects/
+│   │   ├── ide-workspace-do.ts          # Hibernatable WS Gatekeeper + CRDT + CoW delta + auto-sleep Container
+│   │   ├── container-lite-do.ts         # Orchestrator `UnulLiteContainer` (`basic` 1 GiB)
+│   │   └── container-full-do.ts         # Orchestrator `UnulFullContainer` (`standard-1` 4 GiB)
+│   ├── storage/
+│   │   ├── artifacts-git.ts             # `env.ARTIFACTS`: create, fork template instan, short-lived write token
+│   │   ├── workspace-snapshot.ts        # Backup/restore tarball zstd `/workspace` & `node_modules` ke R2
+│   │   └── cow-delta.ts                 # Adaptasi `cowDeltaEngine.ts` dari vzdesk untuk riwayat revisi cepat
+│   ├── ai/
+│   │   └── copilot-router.ts            # Workers AI (`qwen2.5-coder-32b`) + AI Search RAG (docs UNUL & repo)
+│   ├── migrations/
+│   │   └── 0001_initial_ide.sql         # Skema D1 `UNUL_IDE_DB`
+│   └── cron/
+│       └── warmup-and-gc.ts             # Cron */15: cache OpenVSX di KV + bersihkan snapshot kedaluwarsa (pola vzfithealth)
+│
+├── containers/                          # Multi-stage Dockerfiles (di-build di GitHub Actions)
+│   ├── unul-lite/                       # `basic` (1 GiB RAM, 4 GB disk): Node/Bun + Python + PTY ringan
+│   │   ├── Dockerfile
+│   │   └── entrypoint.sh                # Hydrate repo dari `http://cf-bindings.internal/artifacts` & R2 sebelum start
+│   └── unul-full/                       # `standard-1` (4 GiB RAM, 8 GB disk): Full Theia Backend + GCC/LLVM + UNUL Enki
+│       ├── Dockerfile                   # Multi-stage `node:24-bookworm` + `gcc`, `clang`, `clangd`, `cmake`, `gdb`, UNUL CLI
+│       ├── entrypoint.sh                # Restore snapshot -> start Theia backend port 3000 -> sync on SIGTERM
+│       └── plugins/                     # Default `.vsix` pre-baked (OpenVSX + `unul-language-ext`)
+│
+├── scripts/
+│   ├── extract-frontend-assets.mjs      # Salin `apps/theia-browser/lib/frontend` -> `./dist/ide` + cek batas 25 MiB
+│   └── sync-unul-templates.mjs          # Seed starter template ke Cloudflare Artifacts (`unul-hello`, `c-llvm`, `web-ts`)
+│
+├── wrangler.jsonc                       # Konfigurasi Workers Paid, Routes, Containers, DO, D1, KV, R2, Artifacts, AI
+├── package.json                         # Workspace root (pnpm/yarn/bun)
+└── README.md
+4. Gambaran Kasar wrangler.jsonc
+jsonc
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "unul-cloud-ide",
+  "main": "cloudflare/worker-ide.ts",
+  "compatibility_date": "2026-12-07",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  // Isolasi dual-domain ($0 Universal SSL di kedua zona Free)
+  "routes": [
+    { "pattern": "ide.unul.dev/*", "zone_name": "unul.dev" },
+    { "pattern": "*.unul.app/*", "zone_name": "unul.app" }
+  ],
+  "limits": { "cpu_ms": 30000 },
+  // Frontend Theia + Portal Shell disajikan langsung dari Edge CDN (tanpa membangunkan Container)
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/services/*", "/ws/*", "/preview/*"]
+  },
+  "containers": [
+    {
+      "class_name": "UnulLiteContainer",
+      "image": "./containers/unul-lite/Dockerfile",
+      "instance_type": "basic",      // 1/4 vCPU, 1 GiB RAM, 4 GB disk
+      "max_instances": 4
+    },
+    {
+      "class_name": "UnulFullContainer",
+      "image": "./containers/unul-full/Dockerfile",
+      "instance_type": "standard-1", // 1/2 vCPU, 4 GiB RAM, 8 GB disk (Theia Backend + GCC/Clang + UNUL Enki)
+      "max_instances": 2
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "IDE_WORKSPACE_DO", "class_name": "IdeWorkspaceDO" },
+      { "name": "UNUL_LITE_CONTAINER", "class_name": "UnulLiteContainer" },
+      { "name": "UNUL_FULL_CONTAINER", "class_name": "UnulFullContainer" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["IdeWorkspaceDO", "UnulLiteContainer", "UnulFullContainer"]
+    }
+  ],
+  // Storage & AI khusus UNUL Cloud IDE
+  "d1_databases": [{ "binding": "UNUL_IDE_DB", "database_name": "unul-ide-db" }],
+  "kv_namespaces": [{ "binding": "UNUL_IDE_KV" }],
+  "r2_buckets": [{ "binding": "UNUL_IDE_R2", "bucket_name": "unul-ide-workspaces" }],
+  "artifacts": [{ "binding": "ARTIFACTS", "namespace": "unul-ide-repos" }],
+  "ai": { "binding": "AI" },
+  "worker_loaders": [{ "binding": "DYNAMIC_RUNNER" }], // Tier 0 JS/TS snippet runner
+  // Service Bindings tersembunyi ke ekosistem vz.gay (0 ms internal, brand di UI tetap UNUL)
+  "services": [
+    { "binding": "VZRTC_SERVICE", "service": "vzrtc" },
+    { "binding": "VZCONVERT_SERVICE", "service": "vzconvert" },
+    { "binding": "VZMAIL_SERVICE", "service": "vzmail" }
+  ],
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": true, "persist": true },
+    "traces": { "enabled": true, "persist": true }
+  }
+}
+5. Alur Lifecycle Workspace (Agar Biaya Tetap Murah & Anti Kehilangan File)
+Create Workspace (< 1 detik): User pilih template (UNUL Enki App, C/C++ GCC-LLVM, TypeScript Web) → Worker memanggil env.ARTIFACTS.get(template).fork() + mencatat metadata di UNUL_IDE_DB → belum menyalakan Container.
+Open IDE (< 200 ms — Mode Edge): Browser memuat bundle statis Theia dari ide.unul.dev (ASSETS) + membaca pohon file dari IdeWorkspaceDO / ARTIFACTS → user langsung bisa baca & edit kode dengan 0 detik cold-start dan $0 biaya Container.
+Wake Compute (On-Demand — Mode Active): User klik Terminal, Run/Compile (gcc/clang/enki), atau Start Preview → IdeWorkspaceDO membangunkan UnulFullContainer (1–3 detik), entrypoint menarik commit terakhir dari Artifacts + cache node_modules/build dari R2 lewat http://cf-bindings.internal/..., lalu menyambungkan WebSocket /services/* dan mengekspos preview di https://3000-<ws-id>-<token>.unul.app.
+Idle & Auto-Sleep (Scale-to-Zero): Jika tidak ada aktivitas terminal/LSP selama misalnya 5–10 menit:
+IdeWorkspaceDO mengirim sinyal graceful flush ke Container → commit/snapshot delta ke Artifacts & R2.
+IdeWorkspaceDO menutup koneksi WebSocket sisi Container sehingga Container masuk mode sleep (\$0 compute) dan IdeWorkspaceDO masuk WebSocket Hibernation (\$0 durasi), sementara editor di browser tetap bisa dibaca/diedit di mode Edge!
+6. Urutan Eksekusi MVP yang Realistis
+MVP 1 (Fondasi & Auth + Edge Shell): Setup wrangler.jsonc, domain ide.unul.dev & *.unul.app, IdeWorkspaceDO, Auth0 cache + HMAC session, dan portal-shell dashboard daftar workspace.
+MVP 2 (Theia Container + Split Frontend + GCC/LLVM/UNUL): Build image containers/unul-full di GitHub Actions, ekstrak lib/frontend ke ASSETS, pasang unul-branding + unul-edge-bridge, uji compile C/UNUL & preview port di *.unul.app.
+MVP 3 (Persistensi Artifacts/R2 + Auto-Sleep Gatekeeper): Aktifkan ResourceGateway (interceptOutboundHttp), snapshot R2, dan idle detector di IdeWorkspaceDO agar Container pasti tidur saat tab ditinggal.
+MVP 4 (Power-Ups): Pasang unul-ai-copilot (@theia/ai + Workers AI/Gemini + RAG docs unulai), 6-digit Live Collab, unul-live-huddle (vzrtc), dan opsi offload build berat ke Azure Container Apps.
+
+Kalau struktur dan alurnya sudah pas dengan bayangan Anda, kita bisa mulai dari MVP 1 (inisialisasi struktur repo, wrangler.jsonc, skema D1, dan skeleton Worker + IdeWorkspaceDO) langsung di /home/nabhanrp/_project/unul-cloud-ide kapan pun Anda siap.
+
+kalau web my.unul.app dan unul.app engga kosong atau rediret tetapi yang 1 buat portal aplikasi seperti app.vz.gay dan yang 1 buat landing page dan docs seperti unul.dev apakah bisa? soalnya shared sama preview ya?
+
+Secara teknis routing Cloudflare: 100% bisa. Namun dari sisi keamanan browser (Same-Site), ada perbedaan penting antara menaruh landing page statis vs portal aplikasi ber-login di domain yang sama dengan preview (*.unul.app).
+
+1. Dari Sisi Routing Cloudflare (Tidak Bentrok)
+
+Di Cloudflare Workers, route yang lebih spesifik selalu menang atas route wildcard (sama seperti desk.vz.gay/* yang menang atas *.vz.gay/* di vzdesk):
+
+unul.app/* (apex, tidak terkena *.unul.app/*) → Landing Page & Docs
+my.unul.app/* (spesifik, menang atas wildcard) → Portal Aplikasi
+*.unul.app/* → Worker Preview Sandbox (https://<port>-<ws-id>-<token>.unul.app)
+
+Anda juga wajib menambahkan daftar reserved subdomains (my, www, app, api, docs, admin, auth) di generator ID sandbox agar preview user tidak pernah memakai nama tersebut.
+
+2. Dampak Berbagi Domain dengan Preview (*.unul.app)
+
+Di sini Anda perlu membedakan kedua halaman tersebut:
+
+unul.app (Landing Page & Docs Publik — AMAN): Karena isinya publik, statis, dan tidak menyimpan cookie login/sesi user, menaruhnya di unul.app bersama *.unul.app relatif aman.
+my.unul.app (Portal Aplikasi seperti app.vz.gay — ADA CATATAN KEAMANAN): Jika my.unul.app punya login Auth0 atau daftar proyek/token user:
+Browser memisahkan localStorage antara my.unul.app dan 3000-ws123.unul.app (karena beda Origin), tetapi keduanya masih dianggap satu Site (unul.app) oleh browser (sebelum masuk Public Suffix List / PSL).
+Artinya, kode JS user yang berjalan di 3000-ws123.unul.app berpotensi melakukan cookie tossing (menulis cookie Domain=.unul.app ke browser agar ikut terkirim ke my.unul.app) dan request dari preview ke my.unul.app akan dianggap SameSite oleh browser.
+Selain itu, jika suatu hari ada preview user di *.unul.app yang terkena flag phishing Google Safe Browsing, my.unul.app dan unul.app bisa ikut terkena peringatan browser.
+3. Rekomendasi Paling Rapi
+Opsi Paling Aman: Taruh Portal Aplikasi yang ada login-nya di my.unul.dev (atau app.unul.dev, satu keluarga domain terpercaya bersama ide.unul.dev), lalu biarkan unul.app khusus untuk landing page info/status runtime (tanpa login) dan *.unul.app untuk preview sandbox.
+Kalau Tetap Ingin Memakai my.unul.app: Pastikan 3 pengaman ini aktif:
+Semua cookie sesi di my.unul.app memakai prefix __Host- (Secure; HttpOnly; Path=/ tanpa atribut Domain=), dan mutasi API mengandalkan Authorization: Bearer ... bukan cookie semata.
+Middleware Worker my.unul.app menolak request mutasi (POST/PUT/DELETE) yang header Origin-nya berasal dari *.unul.app.
+Bila nanti preview dibuka luas untuk publik, daftarkan unul.app ke Public Suffix List (PSL) (seperti .run.app atau konsep PSL di vzmail) agar setiap subdomain .unul.app terisolasi penuh di tingkat Site.
+nul.app (Landing Page & D… tetapi di layanan yang sudah ada misal, vz mail di 1 workers, dan monorepo https://github.com/nabhan-rp/vzmail itu ketika buka https://mail.vz.gay atau https://links.vz.gay itu belum login dan tidak ada sling silent login, ini pun diadopsi di vzbuilder, vzdesk, vzrtc yang mana monorepo multi layanan multi subdomain tetapi tetap itu masih sama-sama milik internal vz.gay, bukan orang lain
+
+Betul—jika polanya persis seperti vzmail (mail.vz.gay ↔ links.vz.gay), vzdesk, dan vzrtc yang tidak otomatis silent login lintas subdomain dan hanya memakai token SPA in-memory (atau tanpa cookie login sama sekali), maka menaruh unul.app (landing/docs) + my.unul.app (portal aplikasi ala app.vz.gay) + *.unul.app (preview) dalam 1 Worker/monorepo tetap aman dan sangat rapi.
+
+Perbedaan utamanya hanya satu hal sederhana yang perlu dibedakan:
+
+Kasus mail.vz.gay ↔ links.vz.gay (100% First-Party): Kedua subdomain sama-sama menjalankan kode resmi milik Anda sendiri. Sesi @auth0/auth0-react tersimpan terpisah per Origin (sehingga membuka links.vz.gay tidak otomatis masuk ke sesi mail.vz.gay).
+Kasus my.unul.app ↔ 3000-ws123.unul.app (First-Party + Preview Kode):
+Jika my.unul.app hanya berupa portal direktori aplikasi seperti app.vz.gay (tanpa cookie sesi sensitif, atau hanya memakai Auth0 SPA token in-memory via header Authorization: Bearer saat panggil API + cek Origin), maka kode di 3000-ws123.unul.app tidak bisa mencuri sesi my.unul.app.
+Apalagi jika Cloud IDE ini fokus untuk ekosistem internal Anda sendiri (bukan untrusted public hosting), pola monorepo multi-subdomain dalam 1 Worker seperti vzdesk / vzmail / vzrtc justru jauh lebih simpel dikelola.
+(Sebaliknya, kalau nanti *.unul.app dibuka bebas untuk user publik menjalankan kode sembarang orang, Anda sudah punya resep mitigasinya sendiri di vzmail (*.imy.li zero-cookie PSL isolation) dan vzbuilder (domain tenant terpisah dari domain utama)—tinggal pakai __Host- / no-cookie di my.unul.app + tolak Origin: *.unul.app pada endpoint API privat, sementara ide.unul.dev tetap terpisah di .dev.)
+
+Jadi arsitektur 1 monorepo + 1 Worker Anda bisa langsung melayani:
+
+ide.unul.dev → Cloud IDE Theia + API/Workspace DO
+unul.app → Landing Page & Docs
+my.unul.app → Portal Aplikasi UNUL (ala app.vz.gay, tanpa cookie lintas-subdomain)
+*.unul.app → Wildcard Preview Sandbox (dengan daftar reserved subdomains my, www, api, docs, admin agar tidak tertimpa)
+
+Semua aman, konsisten dengan gaya repo vz* Anda, dan masih 100% di dalam Universal SSL gratis Cloudflare.
+
+Apalagi jika Cloud IDE in… buat publik. dan jika unul.app hanya untuk landing page, dan dashboard manajemen akun nya di my.unul.dev dan list aplikasi khusus yang ditulisa pakai bahasa unul di app.unul.dev apakah ngaruh ke seo? karena tld nya itu .dev, bukan .app, tetapi bila itu ada orang yang nulis via ide , kemudian di publish (bukan url previw) boleh misal klik katalog nanti diarahkan misalnya tictactoe.unul.app
+
+Dari sisi SEO maupun keamanan publik, pembagian yang Anda susun itu (*.unul.dev untuk aplikasi inti/akun/katalog dan unul.app + *.unul.app untuk landing, preview, serta aplikasi terbitan user) sudah berada di jalur yang sangat tepat.
+
+Berikut rincian dampaknya terhadap SEO serta aturan penting agar aman dibuka untuk publik:
+
+1. Pengaruh ke SEO (.dev vs .app)
+Tidak ada penalti atau perbedaan ranking antara .dev dan .app: Di Google Search, keduanya sama-sama diperlakukan sebagai gTLD umum (Generic Top-Level Domains). Untuk katalog aplikasi (app.unul.dev), Google menilai kualitas konten, kecepatan, struktur HTML/SSR, dan backlink—bukan apakah ekstensi domainnya .app atau .dev.
+Justru menguntungkan otoritas unul.dev: Karena unul.dev dan ai.unul.dev sudah aktif duluan, menaruh app.unul.dev dan ide.unul.dev di bawah .dev membuat sinyal SEO & reputasi brand terkumpul di satu domain induk (unul.dev), tidak tercerai-berai.
+Tiga hal yang wajib dijaga agar SEO tidak terganggu:
+Hindari Duplicate Content antara unul.dev dan unul.app: Pastikan unul.app tidak menyalin isi halaman unul.dev mentah-mentah. Posisikan jelas perannya: misalnya unul.dev untuk bahasa UNUL, dokumentasi, & portal developer, sedangkan unul.app sebagai showcase / landing ekosistem aplikasi yang dibuat di UNUL (termasuk tautan menuju katalog app.unul.dev dan aplikasi unggulan di *.unul.app).
+Terapkan SSR Meta + JSON-LD + sitemap.xml pada app.unul.dev: Sama seperti yang sudah Anda terapkan di vzdesk (view.vz.gay) dan vzcodeplace, render <title>, <meta description>, OpenGraph, dan JSON-LD langsung di Worker agar halaman katalog app.unul.dev/apps/tictactoe terindeks sempurna oleh Google.
+Pisahkan Indexing Preview vs Published App di *.unul.app:
+URL Preview (p3000-ws123-tk9x.unul.app): Wajib kirim header X-Robots-Tag: noindex, nofollow, noarchive agar ribuan URL sementara/eksperimen yang error atau setengah jadi tidak merusak reputasi crawling unul.app.
+URL Published (tictactoe.unul.app): Baru diizinkan untuk diindeks (index, follow) dan masuk sitemap.xml setelah dipublikasikan resmi.
+2. Arsitektur Keamanan untuk Publik (*.unul.dev vs *.unul.app)
+
+Dengan memindahkan my.unul.dev dan app.unul.dev ke .dev, masalah cookie Same-Site yang sebelumnya kita bahas otomatis hilang:
+
+Seluruh subdomain *.unul.dev (unul.dev, ai.unul.dev, ide.unul.dev, my.unul.dev, app.unul.dev) 100% hanya menjalankan kode resmi milik Anda sendiri.
+Halaman unul.app hanya berupa landing page statis tanpa cookie login/sesi sensitif. Jadi seandainya ada kode JS user di *.unul.app, tidak ada akun atau sesi di .dev maupun di unul.app yang bisa disentuh.
+
+Agar fitur Publish ke <slug>.unul.app aman untuk pengguna publik, terapkan 3 pembeda ini:
+
+Pisahkan Format & Mesin Penyajian Preview vs Published:
+Preview sementara (p3000-<wsId>-<token>.unul.app): Diteruskan oleh proxyToSandbox ke Container yang sedang menyala (hanya aktif selama sesi IDE/preview berjalan).
+Published app (tictactoe.unul.app): Saat user klik "Publish to Catalog", hasil build/bundle aplikasi UNUL/web-nya disimpan ke R2 + KV routing (slug -> r2Key). Jadi saat ratusan/ribuan pengunjung membuka tictactoe.unul.app dari katalog app.unul.dev, file disajikan 100% dari R2 + Edge Cache (\$0 biaya Container, 0 ms cold start) tanpa membangunkan Container IDE pembuatnya!
+Adopsi Gerbang standalone_whitelist & Anti-Phishing ala vzgames:
+Jangan biarkan user publik langsung mendapat slug bersih seperti login.unul.app, bca.unul.app, atau tictactoe.unul.app tanpa filter.
+Terapkan daftar reserved slugs (www, api, app, my, admin, auth, login, mail, dll.) dan antrean moderasi/whitelist (seperti tabel standalone_requests & standalone_whitelist di vzgames/cloudflare/schema.sql) + Turnstile sebelum sebuah slug bersih aktif di publik.
+(Jika aplikasi belum terkurasi/masih mode draft share, berikan URL preview acak/tertoken atau tampilkan di bawah sub-path/warning banner agar reputasi domain unul.app tidak terkena flag Google Safe Browsing.)
+Public Suffix List (PSL) Saat Sudah Ramai: Begitu ratusan aplikasi publik user aktif di <nama>.unul.app, daftarkan unul.app ke Public Suffix List agar setiap aplikasi user (tictactoe.unul.app vs app2.unul.app) diperlakukan sebagai situs yang sepenuhnya terpisah oleh browser.
+Published app (tictactoe.… ini apakah bisa pakai metode yang sama yang dilakukan oleh vzbuilder ? https://builder.vz.gay sc: https://github.com/nabhan-rp/vzbuilder yang mana itu auto publish $web-users.kaca.blog dan 3 domain lainnya
+
+Bisa banget—bahkan itu pola yang paling tepat! Anda bisa memakai metode persis seperti vzbuilder (TENANT_ROUTING_KV + D1 sites + R2 + SSR SEO/Sitemap + FirstLoginConsentModal), cukup dengan sedikit penyesuaian karena output dari Cloud IDE berupa multi-file hasil build (index.html, .js, .css, .wasm), bukan sekadar blok JSON.
+
+Berikut cara mengadaptasi metode vzbuilder ke *.unul.app:
+
+1. Pola vzbuilder yang Langsung Dipakai Ulang
+Routing Subdomain Otomatis (KV + D1):
+Sama seperti tabel sites (hostname unique) dan TENANT_ROUTING_KV di vzbuilder/cloudflare/worker-builder.ts:
+Ketika user klik Publish di IDE ide.unul.dev dan memilih slug tictactoe, Worker mengecek ketersediaan (subdomains/check + reserved word blocklist seperti my, www, api, login, admin, unul), menyimpan metadata ke D1 (published_apps), lalu menulis mapping tictactoe.unul.app → { r2Prefix, version, status } ke KV (UNUL_APP_ROUTING_KV).
+Ketika pengunjung membuka https://tictactoe.unul.app, Worker cukup baca dari KV (~1–5 ms) dan langsung menyajikan filenya—tanpa membangunkan Container IDE sama sekali.
+Auto-Publish Tanpa Approval Manual (Seperti *.kaca.blog):
+Jika ingin langsung live otomatis (auto-publish) saat user klik Publish, pertahankan 3 pengaman yang sudah ada di vzbuilder:
+First-Login / Publish ToS Consent (legalConsent) sebelum user pertama kali bisa menerbitkan app ke publik.
+Reserved Slug & Anti-Phishing Check (mencegah slug sensitif seperti nama bank/brand besar).
+Abuse Report + Instant Takedown (status: 'draft' | 'published' | 'suspended' yang langsung mematikan akses di KV/D1 jika ada laporan masuk ke support.vz.gay / tabel abuse_reports).
+Auto SEO + Katalog app.unul.dev:
+Pola buildTenantSeoMetadata, renderSocialMetaHeadTags, buildTenantSitemapXml, dan robots.txt di worker-builder.ts bisa langsung dipakai di app.unul.dev dan di halaman aplikasi publik tictactoe.unul.app—sedangkan URL preview sementara (p3000-<ws>-<token>.unul.app) tetap dipisah formatnya dan dipasangi header X-Robots-Tag: noindex, nofollow.
+2. Satu Penyesuaian dari vzbuilder (Single-Payload D1 → Multi-File Bundle R2)
+
+Di vzbuilder, konten web disimpan sebagai blocks_json / customCode di D1 (sites.payload_json) dan dirender langsung di Worker (bahkan untuk DIY code mode dibungkus <iframe sandbox="allow-scripts" srcdoc="...">).
+
+Untuk UNUL Cloud IDE, hasil build user biasanya berbentuk folder dist/ (HTML + JS + CSS + .wasm hasil compile UNUL/Clang). Penyesuaiannya sangat simpel:
+
+Saat Publish: Worker (atau entrypoint Container sebelum sleep) mengunggah seluruh isi folder dist/ proyek ke R2:
+text
+published/tictactoe/v3/index.html
+published/tictactoe/v3/main.js
+published/tictactoe/v3/enki.wasm
+Saat Pengunjung Membuka tictactoe.unul.app/main.js: Worker membaca prefix aktif dari KV (published/tictactoe/v3/), mengambil objek tersebut dari R2 + menyimpannya di Workers Cache API (caches.default) dengan ETag/Cache-Control.
+Bonus jika pakai versi (v1, v2, v3): Rollback ke versi rilis sebelumnya tinggal mengubah 1 string active_version di D1 & KV dalam milidetik (instant rollback), dan pengunjung tidak pernah melihat file yang terpotong setengah saat user sedang men-deploy ulang.
+3. Bagaimana Jika Aplikasi yang Di-Publish Butuh Backend (Bukan Statis Saja)?
+80% kasus (HTML/CSS/JS/React/UNUL Wasm): Cukup R2 + KV + Edge Cache di atas (\$0 biaya Container per pengunjung).
+Jika aplikasi user punya backend ringan (mis. endpoint API JS/TS atau database kecil): Anda bisa menyambungkan mapping KV tersebut ke Dynamic Workers (worker_loaders) (1.000 unique/bln gratis di Workers Paid) + 1 ephemeral/project vault D1/DO (atau nantinya NurDB!).
+
+Jadi secara teknis, hampir seluruh blueprint vzbuilder (d1Router, domainRules, seoEngine, subdomainChecker, abuseStore, TENANT_ROUTING_KV) bisa langsung di-reuse ke app.unul.dev + *.unul.app dengan modifikasi utama pada penyimpanan static build di R2.
+
+3. Bagaimana Jika Aplikas… nah artinya itu nurdb bisa buat db nya situs yang memerlukan db ya? baik untuk *.unul.app atau berbagai domain client di vz builder?
+
+Benar sekali—justru di situlah peran paling masuk akal untuk NurDB (nurdb.vz.gay)!
+
+Jika dibangun di atas Durable Objects SQLite (NurVaultDO), satu mesin NurDB bisa langsung menjadi Backend-as-a-Service (mirip mini-Supabase / Firebase) baik untuk:
+
+Aplikasi dari UNUL Cloud IDE (*.unul.app) — misalnya tictactoe.unul.app butuh leaderboard skor, simpan state game, login pemain, atau komentar.
+Situs klien di VZ Builder (*.kaca.blog, *.kopi.pw, *.orgz.top, *.jajanan.online) — misalnya form custom, inventori stok dinamis, membership, atau halaman interaktif di luar skema blok statis bawaan vzbuilder.
+1. Kenapa NurDB Berbasis Durable Objects SQLite Unggul untuk Situs Publik?
+Tidak Terbatas Kuota 50.000 Database seperti D1: Di Cloudflare Workers Paid, D1 dibatasi default 50.000 database per akun. Sebaliknya, jumlah instance Durable Object (idFromName(vaultId)) tidak dibatasi per tenant—ratusan ribu situs di *.unul.app maupun vzbuilder masing-masing bisa punya 1 NurVaultDO terisolasi (maks 10 GB SQLite per vault).
+Biaya Storage Lebih Murah & Nol Saat Tidur: DO SQLite di Workers Paid sudah termasuk 25 miliar rows read/bln, 50 juta rows written/bln, dan 5 GB storage gratis (overage storage-nya hanya $0.20/GB-bln, lebih hemat dibanding D1 yang \$0.75/GB-bln). Saat situs tictactoe.unul.app sepi pengunjung, NurVaultDO-nya ikut tidur (\$0 compute duration).
+Otomatis Dapat Fitur Realtime Subscriptions: Karena NurVaultDO mendukung WebSocket Hibernation API, aplikasi yang terhubung bisa langsung mendengarkan perubahan tabel secara live (mis. papan skor real-time atau status pesanan di toko) tanpa server Socket.IO terpisah.
+2. Dua Mode Akses Agar Aman Dipakai Situs Publik
+
+Supaya kode HTML/JS yang berjalan di browser user (tictactoe.unul.app atau toko.jajanan.online) tidak membocorkan atau merusak seluruh isi database, NurDB cukup memakai 2 jenis kunci akses:
+
+Mode Frontend Browser (Publishable Key nur_pub_... + Row/Collection Policy):
+Di kode frontend tictactoe.unul.app, developer cukup memanggil endpoint https://nurdb.vz.gay/v1/<vault-id>/... (atau <vault-id>-nurdb.vz.gay) memakai Publishable Key.
+Di dalam NurVaultDO, Anda atur aturan izin per koleksi/tabel (contoh: tabel scores boleh INSERT & SELECT publik dengan batas ukuran & rate limit; tabel users atau settings hanya bisa dibaca pemilik owner_sub atau ditolak total dari nur_pub_...).
+Mode Backend Aman (Service Binding / Dynamic Worker RPC):
+Untuk vzbuilder: Worker vzbuilder memanggil NurDB langsung lewat Cloudflare Service Binding (env.NURDB_SERVICE.fetch(...)) (~0 ms, internal).
+Untuk backend app dari UNUL Cloud IDE: Jika app di *.unul.app memiliki logic server di Dynamic Worker (worker_loaders), Worker induk menyuntikkan Vault Token/RPC khusus hanya untuk vaultId milik proyek itu—sehingga satu aplikasi tidak pernah bisa mengintip vault milik aplikasi lain.
+3. Pengaman Wajib untuk Multi-Tenant Publik
+Batas Kuota per Vault: Terapkan kuota di level aplikasi di dalam NurVaultDO (mis. tier gratis per proyek dibatasi 50 MB / 100.000 baris, atau rate limit per menit di KV) agar 1 situs user yang kena spam/bug infinite loop tidak menguras kuota rows written akun Cloudflare Anda.
+Auto-Expire untuk Preview (setAlarm): Jika user hanya sedang mencoba preview p3000-ws123-tk9x.unul.app, buatkan vault sementara yang otomatis terhapus (ctx.storage.setAlarm()) setelah beberapa jam—sedangkan saat user resmi klik Publish ke tictactoe.unul.app, barulah dibuatkan vault permanen yang terikat ke owner_sub Auth0-nya.
+
+Dengan alur ini, UNUL Cloud IDE menjadi tempat menulis kode & menguji di *.unul.app, VZ Builder menjadi tempat membangun web no-code/low-code di *.kopi.pw/*.kaca.blog, dan NurDB menjadi mesin database bersama yang memberi "nyawa" dinamis bagi keduanya.
+
+eh untuk auth, apakah lebih baik tetep pakai auth0 atau buat kedepannya membuat 1 layanan vz baru, namanya vz auth (udah ada vz mail juga itu) yang nanti bisa add oauth api seperti google atau openai/chatgpt?
+
+Saran paling aman dan realistis: jangan mengganti total Auth0 (accounts.vz.gay) dengan sistem login/password buatan sendiri—tetapi jika suatu saat Anda membuat layanan VZ Auth (auth.vz.gay), posisikan ia sebagai OAuth Broker / API Connector di atas Auth0, bukan pengganti database password Auth0.
+
+Berikut pertimbangan teknisnya, termasuk soal menghubungkan OAuth Google dan OpenAI / ChatGPT:
+
+1. Kenapa Sebaiknya Login Inti Tetap di Auth0?
+Auth0 Free (hingga 25K MAU) sudah menyediakan Unlimited Social Connections (Login dengan Google, GitHub, dll.), proteksi Brute-Force, Suspicious IP Throttling, dan PKCE tanpa perlu Anda rawat sendiri.
+Auth0 juga sudah punya fitur Token Vault (Connected Accounts): Fitur ini memang dibuat khusus agar aplikasi (atau AI agent di IDE Anda) bisa memanggil API pihak ketiga seperti Google atau GitHub atas nama user yang sudah login—Auth0 yang menyimpan & me-refresh OAuth access/refresh token penyedia luar tersebut secara aman, tanpa Anda harus menyimpan token OAuth sensitif di D1 sendiri.
+Kalau Anda menulis ulang sistem login + penyimpanan kredensial dari nol di D1 (VZ Auth), Anda kembali menanggung risiko keamanan login, proteksi brute-force, verifikasi email, dan rotasi sesi yang sejak awal ingin Anda hindari.
+2. Tentang Menghubungkan "OAuth API seperti Google atau OpenAI/ChatGPT"
+
+Ada perbedaan penting antara Google OAuth dan OpenAI/ChatGPT OAuth yang perlu Anda ketahui sebelum membangunnya:
+
+Google OAuth: Sangat mudah—bisa langsung aktif sebagai Social Connection di Auth0 (termasuk Offline Access untuk mendapatkan refresh token lewat Auth0 Token Vault jika IDE/VZ Desk ingin mengakses Google Drive/Calendar user).
+OpenAI / ChatGPT OAuth (Sign in with ChatGPT): OpenAI menggunakan OAuth 2.0 / OIDC melalui https://auth.openai.com/.well-known/openid-configuration:
+Untuk identitas dasar (openid, profile, email), OpenAI bertindak seperti Sign in with Google.
+Untuk memakai kuota paket ChatGPT Plus/Pro user di dalam aplikasi luar (scope chatgpt.tokens.use.direct + offline_access + resource.invoke ke https://api.openai.com/v1), aksesnya ketat dan khusus untuk integrasi/aplikasi developer yang memenuhi syarat dan terdaftar resmi di program OpenAI (serta tidak pernah memberi akses ke riwayat chat pribadi atau raw API key user).
+Untuk integrasi custom OIDC seperti ini, Anda bisa menyambungkannya lewat Custom Social/OIDC Connection di Auth0 atau lewat OAuth2 PKCE Client khusus di backend Worker.
+3. Kapan Membuat VZ Auth (auth.vz.gay) Benar-Benar Masuk Akal?
+
+Anda baru perlu membuat layanan VZ Auth (sebagai OAuth 2.0 Broker Layer di atas Auth0) jika ingin membuka dua kemampuan ini ke publik:
+
+Menyediakan tombol "Login with VZ / UNUL" untuk Aplikasi Buatan User (*.unul.app, *.kopi.pw, atau aplikasi eksternal):
+Jika puluhan developer membuat app di UNUL Cloud IDE atau VZ Builder dan ingin fitur login user, Anda tidak mungkin mendaftarkan ratusan Client ID secara manual di dashboard Auth0 Anda.
+Dengan VZ Auth sebagai Broker di depan Auth0: user tetap login aman lewat Auth0 (accounts.vz.gay), lalu VZ Auth (Worker + D1/DO) menampilkan Consent Screen ("Izinkan tictactoe.unul.app mengakses nama & email Anda?") dan mengeluarkan token OAuth2/OIDC terisolasi untuk aplikasi user tersebut.
+Brankas Connected OAuth Apps Mandiri (Jika Diperlukan di Luar Auth0 Token Vault):
+Jika nanti Anda punya banyak konektor OAuth spesifik (mis. Google Drive, GitHub, atau provider OAuth khusus yang tidak tersedia di preset Auth0), Worker VZ Auth bisa berperan sebagai pengelola token koneksi pihak ketiga tersebut—dengan syarat token refresh di D1/DO wajib dienkripsi AES-256-GCM menggunakan kunci rahasia di Worker Secret (dan tetap tidak menyimpan password user).
+
+Kesimpulan singkat: Untuk sekarang dan tahap awal UNUL Cloud IDE, tetap pakai Auth0 (accounts.vz.gay) untuk login + manfaatkan Auth0 Social Connections / Token Vault untuk koneksi ke Google & GitHub. Layanan VZ Auth cukup disimpan sebagai Layer Broker nanti saat developer di *.unul.app mulai butuh tombol "Login with UNUL / VZ" di aplikasi buatan mereka.
+
+2. Tentang Menghubungkan … itu bukan seperrti itu, dan ya maksudnya vz auth itu untuk b2b b2c saas auth nya vz, tetepi yang login ke auth.vz.gay itu pakai accounts.vz.gay dari auth0, tetapi jika ada users yang bikin app auth pakai vz auth itu bisa diintegrasikan seperti google/chatgpt/microsoft/fb dll ke aplikasi mereka dengan tombol login dengan akun vz auth, nah yang mana itu kalau aplikasinya buatan orang lain (bukan internal developer vz.gay, pakainya vz auth dan pakai domain sendiri , bukan unul.* bukan *.vz.gay) 
+
+Sekarang baru 100% klop maksudnya! Jadi VZ Auth (auth.vz.gay) adalah OAuth 2.0 / OIDC Identity Provider ("Login with VZ") untuk aplikasi eksternal milik developer luar (di domain mereka sendiri, di luar *.vz.gay dan *.unul.*)—persis seperti tombol "Login with Google / Microsoft / Facebook / ChatGPT"—sementara di belakang layar, pengguna yang masuk ke auth.vz.gay tetap login aman lewat accounts.vz.gay (Auth0).
+
+Ini arsitektur Federated OAuth Broker yang sangat elegan dan 100% bisa dibangun serverless di Cloudflare Workers Paid tanpa membahayakan keamanan password user Anda.
+
+1. Alur Kerja "Login with VZ" (auth.vz.gay) untuk Domain Luar (myapp.com)
+text
+[App Eksternal: myapp.com]
+   │ 1. Klik "Login with VZ" -> redirect ke auth.vz.gay/oauth/authorize
+   ▼
+[VZ Auth Broker: auth.vz.gay] (Cloudflare Worker + D1 + WebCrypto JWKS)
+   │ 2. User belum punya sesi? -> Login lewat accounts.vz.gay (Auth0)
+   │    (Password, MFA, Passkey, Brute-Force Protection tetap di Auth0!)
+   │ 3. Kembali ke auth.vz.gay -> tampilkan Consent Screen:
+   │    "myapp.com ingin mengakses Nama, Email, Avatar VZ Anda"
+   │ 4. User klik Izinkan -> terbitkan 1-time `code` -> redirect ke myapp.com/callback
+   ▼
+[Backend myapp.com]
+   │ 5. POST auth.vz.gay/oauth/token (tukar `code` + PKCE + `client_secret`)
+   └──► Dapat OIDC `id_token` (JWT RS256), `access_token`, & `userinfo`
+        (Standar OIDC: bisa dipakai NextAuth, Laravel Socialite, Python, Go, dll.)
+
+Kenapa pola ini jauh lebih baik daripada memberi akses Auth0 langsung ke developer luar?
+
+Developer luar tidak menyentuh dashboard Auth0 Anda (accounts.vz.gay tetap bersih).
+Anda bebas mengatur aturan aplikasi pihak ketiga (kuota app per akun, review aplikasi terverifikasi, pencabutan izin per aplikasi dari myaccount.vz.gay) di D1 milik auth.vz.gay.
+Password & proteksi serangan login tetap 100% dijaga Auth0, bukan di D1 Anda.
+2. Komponen Inti yang Perlu Dibangun di auth.vz.gay (Workers Paid)
+
+Untuk bisa langsung kompatibel dengan semua library OAuth/OIDC standar di luar sana (NextAuth/Auth.js, Laravel Socialite, WordPress, SDK bahasa apa pun), auth.vz.gay cukup menyediakan 5 endpoint standar OIDC:
+
+GET /.well-known/openid-configuration — Dokumen OIDC Discovery agar framework pihak ketiga cukup mengisi issuer: "https://auth.vz.gay" dan semuanya otomatis terkonfigurasi.
+GET /.well-known/jwks.json — Publikasi Public Key (RS256 atau ES256 dengan kid, mis. vz-key-2026-12) agar myapp.com bisa memverifikasi id_token JWT Anda secara offline (private key disimpan aman di Cloudflare Worker Secret).
+GET /oauth/authorize — Validasi client_id, exact-match redirect_uri, PKCE (code_challenge), login user lewat accounts.vz.gay (Auth0), lalu tampilkan Consent Screen.
+POST /oauth/token — Menukar authorization_code (berlaku 60 detik, sekali pakai) + code_verifier / client_secret menjadi id_token JWT, access_token, dan (opsional) refresh_token.
+GET /oauth/userinfo — Mengembalikan klaim profil yang disetujui user (sub, name, email, picture) sesuai scope.
+
+(Plus Developer Console kecil di auth.vz.gay/console atau dev.vz.gay tempat developer eksternal membuat client_id + client_secret dan mengatur redirect_uri mereka.)
+
+3. Poin Keamanan & Batasan Penting yang Wajib Dijaga
+Simpan Authorization Code di D1 atau Durable Objects (JANGAN di KV): KV bersifat eventually consistent. Authorization Code (code) wajib hanya bisa ditukar 1 kali secara atomik (langsung hapus/tandai terpakai lewat DELETE ... RETURNING / transaksi DO atau D1) agar kebal terhadap replay/race-condition attack.
+Validasi redirect_uri secara Exact Match & Anti-Phishing:
+Tolak wildcard (https://*.myapp.com/*) pada redirect_uri aplikasi eksternal—wajib URL persis seperti https://myapp.com/api/auth/callback/vz.
+Untuk aplikasi pihak ketiga yang belum diverifikasi admin, tampilkan label peringatan di Consent Screen (seperti "Aplikasi ini dibuat oleh pengembang eksternal, bukan bagian dari vz.gay"), dan aktifkan pelaporan penyalahgunaan ke support.vz.gay.
+Hashing client_secret & Privasi sub:
+Simpan client_secret di D1 dalam bentuk hash (SHA-256 dengan salt/pepper atau PBKDF2/scrypt)—tampilkan plaintext-nya hanya 1 kali saat dibuat.
+Berikan user ID publik khusus dari VZ Auth (misal vz_u_... atau pairwise sub per aplikasi) daripada membocorkan raw auth0|... ID ke semua aplikasi eksternal.
+Dampak ke Kuota 25K MAU Auth0:
+Karena user tetap login lewat accounts.vz.gay (Auth0), total pengguna unik bulanan yang memakai tombol "Login with VZ" di seluruh aplikasi eksternal tetap terhitung ke kuota 25.000 MAU di Auth0 Anda.
+Namun keuntungannya: setelah user login di auth.vz.gay, sesi & refresh token aplikasi luar bisa dikelola langsung oleh auth.vz.gay, sehingga tidak membebani rate limit API /userinfo Auth0 setiap kali aplikasi pihak ketiga me-refresh sesi.
+
+Dengan pola ini, UNUL Cloud IDE (ide.unul.dev), aplikasi buatan user (*.unul.app), VZ Builder (*.kopi.pw), maupun web eksternal domain apa pun bisa punya tombol "Login with VZ" standar industri sementara keamanan akunnya tetap bertumpu di Auth0.
+
+[App Eksternal: myapp.com… tetapi dan itupun beda apex domain, sub domain auth.vz.gay untuk dashboard managemet seperti auth0, sub domain tenant di apex sendiri dan tentunya juga bukan nurdb.tech
+
+Pemisahan itu sangat tepat—persis mengikuti pola arsitektur Auth0 sendiri (manage.auth0.com untuk dashboard ↔ <tenant>.auth0.com untuk runtime OAuth di apex terpisah):
+
+auth.vz.gay → Dashboard Management (developer login via Auth0 accounts.vz.gay, bikin aplikasi/tenant, atur redirect_uris, kelola client_secret, lihat log & branding consent screen).
+*.<auth-apex> (domain apex terpisah dari vz.gay, unul.*, dan nurdb.tech) → Tenant OAuth / OIDC Runtime (https://<tenant>.<auth-apex>/.well-known/openid-configuration, /oauth/authorize, /oauth/token, /oauth/userinfo, /.well-known/jwks.json).
+1. Keuntungan Pemisahan Apex Domain Ini di Cloudflare
+Isolasi Sesi & Keamanan: Cookie sesi admin di auth.vz.gay terpisah total dari sesi login end-user di <tenant>.<auth-apex>.
+$0 Universal SSL + Siap Custom Domain B2B:
+Karena <tenant>.<auth-apex> hanya 1 tingkat (*.<auth-apex>), Universal SSL gratis Cloudflare meng-cover 100%.
+Bila nanti ada klien B2B yang ingin memakai domainnya sendiri (misal accounts.tokoku.com), Anda tinggal pasang Cloudflare for SaaS (seperti di vzbuilder, gratis 100 custom hostnames pertama).
+Menjaga Reputasi vz.gay & unul.*: Jika ada tenant eksternal yang menyalahgunakan halaman loginnya, domain utama ekosistem Anda tidak ikut terdampak (dan saat skala publik membesar, <auth-apex> ideal didaftarkan ke Public Suffix List / PSL agar antar-tenant terisolasi di level Site).
+2. Dua Pilihan Desain di Balik <tenant>.<auth-apex> (Penting untuk Kuota 25K MAU Auth0!)
+
+Begitu tenant eksternal berjalan di <tenant>.<auth-apex>, perhatikan konsekuensi di sisi login end-user-nya:
+
+Mode A — "Login with VZ" (Broker ke accounts.vz.gay Auth0):
+Saat user aplikasi luar mengklik login di https://<tenant>.<auth-apex>, ia tetap diarahkan login lewat accounts.vz.gay (Auth0), lalu kembali ke <tenant>.<auth-apex> untuk Consent Screen.
+Plus: Keamanan password & brute-force 100% ditangani Auth0.
+Minus: Seluruh end-user dari aplikasi pihak ketiga ikut memakan jatah 25.000 MAU Auth0 Anda, dan user tetap melihat layar login accounts.vz.gay.
+Mode B — White-Label B2B/B2C Auth Tanpa Membebani Kuota Auth0 (Passkey + Social Login):
+Developer pemilik tenant tetap login ke dashboard auth.vz.gay memakai Auth0 (accounts.vz.gay).
+Namun untuk end-user aplikasi eksternal di https://<tenant>.<auth-apex>, Anda bisa membiarkan tenant tersebut memilih metode passwordless (Social OAuth: Google / GitHub / Microsoft + Passkey / WebAuthn + Magic Link via vzmail/Resend) yang disimpan di D1 / Durable Object (TenantAuthDO).
+Keuntungannya: Anda tetap tidak menyimpan password user di D1 (aman dari kebocoran hash password & brute-force), aplikasi eksternal mendapat pengalaman white-label di <tenant>.<auth-apex>, dan tidak menghabiskan kuota 25K MAU Auth0 milik akun utama Anda!
+3. Struktur Ringkas di Cloudflare Workers Paid
+Worker 1 (vz-auth-console → auth.vz.gay/*): UI dashboard developer, manajemen tenant & app (client_id, hash client_secret, exact-match redirect_uris), verifikasi sesi Auth0.
+Worker 2 (vz-auth-runtime → *.<auth-apex>/* + SaaS custom hostnames):
+TenantAuthDO (Durable Object SQLite per tenant): Menyimpan one-time authorization code (atomik, TTL 60 detik), state PKCE, rate limit per IP/tenant, serta key signing JWT (RS256/ES256 yang private key-nya di-wrap/enkripsi dengan Master Secret Worker).
+issuer dinamis per hostname: https://<tenant>.<auth-apex> otomatis mengeluarkan metadata .well-known/openid-configuration & jwks.json masing-masing agar langsung terbaca oleh NextAuth/Auth.js, Laravel Socialite, Auth0, maupun aplikasi di *.unul.app.
+Dampak ke Kuota 25K MAU A… tapi itu kan ga berlaku bagi client, karena auth.vz.gay kan bukan pakai auth0, tetapi yang pakai auth0 ketika user daftar layanan vz auth untuk user yang login di bawah vz auth bisa pakai durable object dan sekema nurdb (mungkin ini bagus setelah nurdb selesai dikembangkan)
+
+Tepat sekali! Dengan pemisahan seperti itu, beban Auth0 25K MAU hanya menghitung developer/pemilik tenant yang mendaftar dan mengelola proyek di auth.vz.gay, sementara jutaan end-user milik klien B2B/B2C di <tenant>.<auth-apex> tidak memakan kuota Auth0 sama sekali.
+
+Menjadikan Durable Object / skema NurDB sebagai mesin penyimpan end-user VZ Auth setelah NurDB selesai juga sangat masuk akal secara arsitektur:
+
+1. Kenapa VZ Auth + NurDB (NurVaultDO) Sangat Cocok?
+Isolasi Fisik per Tenant (1 Tenant = 1 Vault DO): Data user, sesi, dan OAuth client milik tenantA dan tenantB tidak bercampur dalam satu tabel raksasa. Tiap tenant otomatis mendapat kapasitas hingga 10 GB SQLite dengan biaya idle $0 saat tidak ada yang login.
+Fitur Bawaan NurDB Langsung Terpakai di Auth:
+TTL / Auto-Expire (setAlarm) → langsung dipakai untuk kedaluwarsa otomatis authorization_code (60 detik), magic_link_token, dan refresh_token.
+CoW Branching → bisa dijadikan fitur "Staging Auth Environment" di dashboard auth.vz.gay (developer bisa meng-clone konfigurasi auth produksi ke staging dalam milidetik!).
+Realtime DO → langsung mendukung fitur "Force Logout All Devices" atau notifikasi sesi baru secara real-time.
+2. Pengaman Wajib Saat End-User Tidak Lagi di Auth0
+
+Karena di <tenant>.<auth-apex> keamanan tidak lagi ditangani oleh engine Auth0, ada 2 pilihan desain agar Anda tetap tenang menghadapi serangan brute-force / AI credential stuffing:
+
+Paling Aman (Passwordless-First): Sediakan untuk klien fitur Social OAuth (Google, GitHub, Microsoft) + Passkey (WebAuthn) + Email OTP. Dengan ini, Anda tidak menyimpan password hash sama sekali di NurDB—sehingga tidak ada hash password yang bisa di-brute-force jika ada kebocoran.
+Jika Tetap Menyediakan Password Klasik di Tenant:
+Wajib gunakan PBKDF2-SHA256 (>= 100.000–310.000 iterasi via WebCrypto, seperti pola enkripsi di vzmail) atau Argon2id Wasm + secret pepper di Worker Secret (bukan di SQLite NurDB).
+Wajib pasang Cloudflare Turnstile + Rate Limiter di dalam TenantAuthDO / KV per (tenantId + ip + email) sebelum pengecekan password dijalankan (ingat batas concurrent CPU di DO, jadi tahan serangan brute-force di pintu Turnstile/KV lebih dulu sebelum masuk ke hashing PBKDF2 yang berat!).
+3. Peta Jalan Ekosistem Jadi Jelas & Berurutan
+
+Kalau dirangkum dari diskusi kita sejauh ini, urutan paling naturalnya terlihat rapi sekali:
+
+UNUL Cloud IDE (ide.unul.dev + *.unul.app) → langsung bangun fondasi IDE Theia + Container GCC/LLVM/UNUL + Auto-Publish *.unul.app (Auth cukup pakai accounts.vz.gay dulu).
+NurDB (nurdb.vz.gay) → bangun mesin NurVaultDO (DO SQLite + TTL + Branching + ACL Key) yang langsung bisa dipakai sebagai database situs *.unul.app dan vzbuilder.
+VZ Auth (auth.vz.gay + *.<auth-apex>) → setelah NurDB stabil, jadikan NurDB sebagai penyimpanan terisolasi untuk tenant end-user VZ Auth, sementara login developer-nya tetap lewat Auth0 (accounts.vz.gay).
+
+Kapan pun Anda ingin mulai mengeksekusi proyek pertama di /home/nabhanrp/_project/unul-cloud-ide (atau membuatkan spesifikasi/skema awalnya terlebih dahulu), langsung beri tahu saja.
+
+isnu.me available for registration apakah bagus ya buat domain vz identity auth end user / merchant di <mercahants>.isnu.me?
+
+Sangat bagus dan cocok! Untuk layanan identity / OAuth runtime bagi merchant & pengguna akhir (https://<merchant>.isnu.me), domain isnu.me punya banyak nilai plus:
+
+1. Kelebihan dari Sisi Teknis, Biaya, & Branding
+Pendek & Bermakna Identity: .me secara alami identik dengan identitas/akun personal, dan panjang isnu.me yang ringkas membuat URL login merchant seperti https://tokoku.isnu.me atau https://warung.isnu.me terlihat rapi, profesional, serta netral untuk B2B/B2C maupun pelajar. (Catatan merek kecil: di Indonesia, kata isnu cukup identik dengan singkatan ISNU — Ikatan Sarjana Nahdlatul Ulama; selama Anda nyaman atau tidak mempermasalahkan asosiasi tersebut secara publik, tidak ada kendala apa pun).
+$0 Universal SSL Cloudflare: <merchant>.isnu.me adalah subdomain tingkat 1 (*.isnu.me), sehingga langsung ter-cover Universal SSL gratis di zona Free Cloudflare.
+Didukung Cloudflare Registrar (At-Cost Flat): .me sudah didukung di Cloudflare Registrar tanpa markup (sekitar $16.56/tahun flat untuk registrasi, renewal, dan transfer + gratis WHOIS privacy & DNSSEC)—jauh lebih stabil dan aman dari jebakan harga perpanjangan mahal dibanding .tech (~\$45–\$50/tahun).
+2. Keamanan Multi-Tenant <merchant>.isnu.me (Kenapa Lebih Aman dari *.unul.app)
+
+Berbeda dengan *.unul.app yang menjalankan HTML/JS bebas milik user, di *.isnu.me yang merender halaman login dan layar OAuth adalah Worker Anda sendiri (100% first-party code):
+
+Jangan izinkan <script> kustom dari merchant: Untuk branding tiap merchant di <merchant>.isnu.me, batasi kustomisasi hanya pada logo, nama aplikasi, warna aksen (hex valid), dan redirect_uris—jangan izinkan HTML/JS bebas agar tidak ada XSS / credential harvesting antar-tenant.
+Isolasi Cookie (__Host- + PSL):
+Wajib gunakan nama cookie ber-prefix __Host- (mis. __Host-isnu_sid, Secure; HttpOnly; Path=/ tanpa atribut Domain=) supaya sesi tokoA.isnu.me tidak bocor atau menimpa tokoB.isnu.me.
+Aktifkan Always Use HTTPS + header Strict-Transport-Security di Worker (karena .me tidak otomatis HSTS-preloaded di browser seperti .dev/.app).
+Saat nanti jumlah merchant publik sudah besar, Anda bisa mendaftarkan isnu.me ke Public Suffix List (PSL).
+Reserved Subdomain Blocklist: Kunci nama-nama sensitif seperti www, api, auth, login, sso, admin, accounts, myaccount, vz, mail, support, billing, docs, cdn, status agar tidak bisa diklaim merchant sembarang.
+
+Dengan pola ini, Anda mendapatkan pemisahan arsitektur yang sangat bersih:
+
+auth.vz.gay → Dashboard Developer/Merchant (login admin via Auth0 accounts.vz.gay)
+<merchant>.isnu.me → Runtime OAuth/OIDC & halaman login end-user merchant (berbasis Durable Objects / skema NurDB)
+ide.unul.dev + *.unul.app → UNUL Cloud IDE & hasil publish aplikasi user!
+Catatan merek kecil: di I… apakah kena hak cipta? bagaiman jika ganti jadi anufa.me ? tapi itu 5 huruf
+
+Secara hukum kekayaan intelektual, nama domain biasanya bukan soal hak cipta (copyright), melainkan merek dagang (trademark) dan potensi kebingungan merek (brand confusion / sengketa domain UDRP).
+
+Berikut perbandingan praktis antara isnu.me dan anufa.me (secara umum dari sisi branding—bukan nasihat hukum formal):
+
+1. Soal isnu.me — Apakah Kena Masalah Merek?
+Secara kelas layanan, berbeda: ISNU adalah organisasi masyarakat/profesi (Ikatan Sarjana Nahdlatul Ulama), bukan penyedia SaaS OAuth/Identity. Selama Anda tidak memakai logo, atribut, atau mengklaim berafiliasi dengan organisasi tersebut, penggunaan kata isnu sebagai layanan auth teknologi tidak otomatis melanggar merek dagang di kelas SaaS (kelas 42).
+Yang jadi pertimbangan lebih ke persepsi pasar: Di Indonesia, sebagian developer atau merchant mungkin langsung mengira tokoku.isnu.me milik atau berafiliasi dengan organisasi tersebut—itu alasan kenapa Anda perlu mempertimbangkan apakah asosiasi itu diinginkan atau tidak.
+2. Bagaimana Jika Diganti ke anufa.me (5 Huruf)?
+Soal 5 huruf: Untuk domain .me, 5 huruf sama sekali tidak panjang (tokoku.anufa.me tetap ringkas, bersih, dan enak dibaca).
+Namun ada temuan nama usaha di bidang yang berdekatan: Di Indonesia sudah ada entitas software/aplikasi bisnis bernama Anufa Technologies (anufa.my.id) (selain jurnal akademik Anufa dan kreator "I'm Anufa"). Karena sama-sama bergerak di bidang software/SaaS di Indonesia, memakai anufa.me untuk platform auth merchant justru lebih dekat ke bidang yang sama dibanding isnu.me.
+3. Cara Paling Aman Memilih Domain 4–6 Huruf untuk VZ Auth
+
+Agar benar-benar bersih untuk jangka panjang B2B/B2C:
+
+Gunakan coined word (kata ciptaan unik) atau turunan dari ekosistem Anda sendiri yang belum dipakai perusahaan software lain—misalnya pola berawalan vz* / unul* / galbay* atau akhiran *id / *auth (contoh konsep: vzid.me, vzme.id, unid.me, nulid.me, atau nama ciptaan baru yang tidak bertabrakan dengan kata/singkatan populer).
+Lakukan 2 pengecekan cepat sebelum registrasi:
+Cari nama tersebut di Google bersama kata "software" / "app" / "tech" untuk memastikan tidak ada perusahaan teknologi aktif dengan nama persis sama.
+Untuk penggunaan komersial serius di Indonesia, cek juga di PDKI DJKI (pdki-indonesia.dgip.go.id) khususnya Kelas 9 (perangkat lunak) dan Kelas 42 (SaaS / layanan TI).
+Gunakan coined word (kata… tidak ada, biar ga bawa nama vz.gay ataupun unul
+
+Paham, Anda ingin domain yang 100% netral (tanpa membawa nama vz maupun unul) supaya merchant eksternal merasa memakai layanan auth independen.
+
+Berikut beberapa opsi kata ciptaan (coined word) 5 huruf untuk .me yang sudah saya saring di pencarian web dan tidak bentrok dengan produk SaaS / perusahaan auth besar (termasuk membuang kandidat seperti velka, klyra, mivra, zavix, qorid yang sudah dipakai software lain):
+
+Kandidat Domain	Contoh Subdomain Merchant	Kesan & Pengucapan
+zorid.me	tokoku.zorid.me	Berakhiran -id (jelas nuansa identity), tegas dan mudah diucapkan
+nuxid.me	tokoku.nuxid.me	Terdengar seperti auth / user ID, pendek dan developer-friendly
+tyvid.me	tokoku.tyvid.me	Ringkas, netral, dan bersih untuk B2B/B2C
+kyvid.me	tokoku.kyvid.me	Mirip key + id, mudah diketik di HP
+syfid.me	tokoku.syfid.me	Ringan dan tidak menyerupai singkatan organisasi umum di Indonesia
+vyvid.me	tokoku.vyvid.me	Mudah diingat pelafalannya (mirip vivid)
+Tips Cepat Sebelum Daftar:
+Cek ketersediaan WHOIS/Registrar langsung (mis. di Cloudflare Registrar sekitar \$16.56/tahun flat untuk registrasi & perpanjangan) karena pencarian web hanya menyaring konflik brand, bukan status registrasi domain.
+Cek faktor salah ketik (typo): Untuk domain auth yang sering dilihat end-user, pilih yang paling gampang dieja secara lisan—biasanya pola konsonan-vokal jelas seperti zorid.me atau nuxid.me paling jarang salah ketik.
+Untuk jaga-jaga komersial di Indonesia, cek sekilas juga nama terpilih di PDKI DJKI (pdki-indonesia.dgip.go.id) pada Kelas 9 & Kelas 42.
+Yang jadi pertimbangan le… tetapi kalau untuk sekedar link auth (bukan landing page) cuma redirect seperti auth0 tidak terlalu mencolok sih link nya
+
+Betul sekali—kalau posisinya murni sebagai domain infrastruktur redirect OAuth (bukan landing page utama yang dipromosikan ke publik), sebagian besar end-user hanya melihatnya sekilas di address bar saat proses login (persis seperti *.us.auth0.com atau *.clerk.accounts.dev) lalu langsung kembali ke domain aplikasi merchant.
+
+Satu-satunya tempat nama domain itu agak terbaca jelas oleh end-user adalah:
+
+Dialog Passkey / WebAuthn & Password Manager browser (karena Passkey mengikat RP ID ke tokoku.isnu.me), dan
+Layar OAuth Google ("Continue to isnu.me" jika merchant memakai Google Client ID bersama milik Anda, kecuali merchant memasukkan Google Client ID-nya sendiri di dashboard auth.vz.gay).
+
+Dan ketika merchant nantinya menginginkan tampilan 100% white-label tanpa embel-embel domain Anda sama sekali, Anda tinggal menyediakan opsi Custom Domain (via Cloudflare for SaaS, mis. login.tokoku.com), sehingga <merchant>.isnu.me cukup bekerja di belakang layar. Jadi selama Anda sendiri nyaman memakainya, isnu.me tetap sangat layak dipakai sebagai domain runtime tenant VZ Auth.
+
+nah sepertinya urutannya begini jadinya = nurdb -> vz auth -> unul cloud ide . Kenapa? karena supaya branding konsisten, itu di luar VZ , selain di luar domain vz.gay, tetapi anggap aja misal holdings/sub holdingnya lain.
+
+Untuk isnu.me, kenapa saya pilih isnu itu karena kepanjangan dari Indentity Secure Native Unifed/Universal seperti kepanjangan dari UNUL sendiri, bisa dilihat d deskropsi repo https://github.com/wisatamasalalu/unul
+
+Garis besar filosofinya sekarang makin kelihatan—sangat nyambung dan konsisten secara brand maupun arsitektur:
+
+UNUL (Unified Native Universal Language — berbasis C, wisatamasalalu/unul)
+ISNU (Identity Secure Native Unified/Universal — isnu.me)
+NurDB (Native Universal Rapid Databases)
+
+Secara teknis, urutan NurDB → VZ Auth (isnu.me) → UNUL Cloud IDE ini memang paling ideal secara dependensi (bottom-up), karena masing-masing lapisan langsung menjadi fondasi lapisan di atasnya:
+
+Tahap 1 — NurDB (Lapis Data Multi-Tenant): Membangun NurVaultDO (Durable Objects SQLite JSON + Relasional, CoW branching <50 ms, TTL setAlarm(), dan ACL API Key). Begitu beres, mesin database ini langsung siap dipakai oleh VZ Builder, VZ Auth, maupun aplikasi *.unul.app.
+Tahap 2 — VZ Auth (auth.vz.gay + <merchant>.isnu.me):
+Dashboard merchant di auth.vz.gay memakai Auth0 (accounts.vz.gay).
+Database end-user & OAuth state tiap merchant berjalan di atas skema/vault NurDB yang terisolasi per tenant di *.isnu.me (dengan saran kecil: cantumkan kepanjangan "Identity Secure Native Unified" secara jelas di halaman login/footer isnu.me agar maknanya langsung terbaca jelas sebagai brand teknologi identitas).
+Tahap 3 — UNUL Cloud IDE (ide.unul.dev + app.unul.dev + *.unul.app): Saat Anda masuk ke tahap Cloud IDE Theia:
+Container (standard-1 dengan gcc/clang) langsung siap meng-compile bahasa C UNUL (wisatamasalalu/unul).
+Aplikasi yang dibuat di IDE dan di-publish ke *.unul.app otomatis sudah punya paket lengkap 1 ekosistem: database instan (NurDB + ephemeral preview DB per branch!) dan tombol login user siap pakai (ISNU *.isnu.me)!
+
+Kalau nanti Anda sudah mulai mengeksekusi salah satu dari ketiga tahap itu—baik memulai kerangka NurDB dulu ataupun menyiapkan unul-cloud-ide di workspace ini—tinggal kabari saja mau mulai merancang bagian mananya terlebih dahulu.
+
+ISNU (Identity Secure Nat… eh ini pakai / , bagusnya unifed atau universal ya?
+
+Untuk posisi kata paling akhir, Universal lebih bagus dan lebih natural:
+
+Secara fungsi produk: isnu.me dipakai oleh aplikasi eksternal lintas platform dan lintas bahasa (Web, mobile, PHP, Node.js, UNUL, domain apa pun). Kata Universal paling tepat menggambarkan interoperabilitas standar OIDC/OAuth yang bisa masuk ke mana saja.
+Secara bahasa Inggris: Unified di ujung frasa tanpa kata benda setelahnya terdengar agak menggantung ("... Native Unified"), sedangkan Universal enak dibaca sebagai penutup—terutama jika ditulis dengan gaya tagline seperti: ISNU — Identity: Secure, Native, Universal
+
+(Pilihan Unified baru lebih cocok jika fokus Anda semata-mata menonjolkan konsep "satu akun terpadu/SSO" dan ditulis seperti Identity: Secure, Native & Unified—namun secara alur baca dan makna produk untuk merchant eksternal, Universal tetap paling kuat.)
+
+sepertinya iya, bagus universal karena artinya bisa digunakan untuk apa sjaa, dan tetap akronimnya ISNU
+
+Pas sekali—ISNU (Identity: Secure, Native, Universal) jadi punya makna yang jelas untuk platform lintas aplikasi sekaligus tetap mempertahankan akronimnya.
+
+Urutan eksekusi Anda sekarang sudah solid:
+
+NurDB (Native Universal Rapid Databases)
+VZ Auth / ISNU (auth.vz.gay + *.isnu.me)
+UNUL Cloud IDE (ide.unul.dev + app.unul.dev + *.unul.app)
+
+Kapan pun Anda siap mulai mengeksekusi salah satunya—baik membuat kerangka awal unul-cloud-ide di workspace ini atau merancang skema teknis NurDB terlebih dahulu—tinggal kabari saja.
+
+Eh ternyata saya nemu domain hidden gems ni dan engga premium statusnya, ada domain ivz.me, apakah yang isnu.me digantikan ini saja? atau yang ini untuk domain CRM di VZ Work ((masih coming soon, list nya ada di https://vz.gay)
+
+Saran saya: isnu.me tetap untuk ISNU, dan ivz.me dipakai untuk VZ Work (CRM).
+
+Kenapa ivz.me jangan menggantikan isnu.me
+
+Tadi Anda sudah memutuskan ISNU berada di luar brand VZ, seperti perusahaan atau sub-holding lain. ivz.me jelas mengandung "vz", jadi tokoku.ivz.me tetap terbaca sebagai produk VZ. Ini bertabrakan dengan alasan Anda memilih isnu.me. Selain itu, akronim Identity: Secure, Native, Universal hanya cocok dengan isnu.
+
+Kenapa ivz.me cocok untuk VZ Work
+VZ Work memang produk VZ, jadi memakai "vz" di domainnya justru konsisten.
+Domain terpisah dari vz.gay berguna untuk CRM B2B. Di lingkungan kantor, sebagian filter DNS korporat sering memblokir TLD .gay, sedangkan .me lebih aman.
+Polanya rapi:
+work.vz.gay / biz.vz.gay → portal dan landing (sesuai katalog)
+<perusahaan>.ivz.me → workspace CRM per perusahaan, cukup satu tingkat sehingga Universal SSL Cloudflare tetap gratis
+Login karyawan tetap lewat accounts.vz.gay (Auth0). Nanti klien besar juga bisa memakai ISNU atau SSO perusahaannya sendiri.
+"i" di depan bisa dimaknai internal atau intranet VZ, cocok untuk ruang kerja tim.
+Soal harga (dari screenshot Anda)
+Spaceship: $1.68 tahun pertama dengan promo SPSR86, perpanjangan $15.53/tahun. Itu sedikit lebih murah daripada Cloudflare Registrar ($16.56 flat) dan jauh lebih murah daripada GoDaddy ($27.99).
+Anda bisa daftar di Spaceship, lalu arahkan nameserver ke Cloudflare. DNS, Workers route, dan SSL tetap jalan normal tanpa harus transfer registrar.
+Kalau nanti ingin semua domain di satu tempat, transfer ke Cloudflare bisa dilakukan setelah masa kunci 60 hari.
+Matikan auto-renew atau cek harga perpanjangannya sebelum tahun kedua.
+
+Jadi kalau keduanya dibeli: isnu.me untuk ISNU dan ivz.me untuk tenant VZ Work CRM.
+
+Ternyata itu hanya berlaku untuk 1 domain saja, tetapi ini di go daddy lebih murah, cuma 1 wkwk
+
+Hati-hati, itu jebakan klasik GoDaddy! Coba lihat tulisan kecil di bawah Rp1 pada screenshot GoDaddy Anda:
+
+Hanya tahun pertama dengan jangka waktu 3 thn
+
+Artinya, saat masuk keranjang, GoDaddy bakal langsung menagih tahun ke-2 dan ke-3 di muka dengan harga normal (~Rp429.000 × 2 = ~Rp858.000+), dan belum termasuk WHOIS privacy berbayar.
+
+Bandingkan dengan Spaceship di screenshot pertama:
+
+isnu.me ($1.68) + ivz.me ($8.70) = Total $10.38 (~Rp170 ribuan untuk 2 domain sekaligus, sudah termasuk gratis WHOIS privacy).
+Renewal tahun berikutnya di Spaceship juga jauh lebih murah ($15.53/thn vs GoDaddy $27.99/thn).
+
+Jadi tetap jauh lebih untung ambil di Spaceship—tinggal pilih mau amankan isnu.me dulu ($1.68) atau sekalian bungkus keduanya ($10.38) mumpung 3-huruf non-premium seperti ivz.me masih tersedia.

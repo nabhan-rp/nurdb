@@ -1,0 +1,46 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "vznurdb-engine",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "*.nurdb.tech/*", "zone_name": "nurdb.tech" },
+    { "pattern": "*-nurdb.vz.gay/*", "zone_name": "vz.gay" }
+  ],
+  "limits": {
+    "cpu_ms": 30000
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "NUR_VAULT",
+        "class_name": "NurVaultDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["NurVaultDO"]
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "NURDB_TOKEN_KV",
+      "id": "REPLACE_WITH_KV_NAMESPACE_ID"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "NURDB_SNAPSHOTS_R2",
+      "bucket_name": "vznurdb-vaults"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": true, "persist": true }
+  }
+}
