@@ -79,11 +79,6 @@ print(resp.json()["rows"])`,
           : 'Dedicated per-app subdomain scoped by project_id and your public nurdb_uuid.',
     },
     {
-      label: lang === 'id' ? 'Alias Ekosistem vz.gay' : 'vz.gay Ecosystem Alias',
-      url: `https://${safeVaultId}-nurdb.vz.gay/query`,
-      note: lang === 'id' ? 'Subdomain alternatif di bawah domain vz.gay.' : 'Alternative subdomain under vz.gay.',
-    },
-    {
       label: lang === 'id' ? 'Gerbang Path REST v1' : 'REST v1 Path Gateway',
       url: `https://nurdb.vz.gay/v1/${safeVaultId}/query`,
       note: lang === 'id' ? 'Akses langsung lewat jalur path pada domain utama.' : 'Path-routed endpoint on the primary domain.',
@@ -203,8 +198,8 @@ print(resp.json()["rows"])`,
               </h2>
               <p className="text-sm leading-relaxed text-slate-600 dark:text-[#9CA3AF]">
                 {lang === 'id'
-                  ? 'Setiap vault NurDB memiliki tiga rute HTTPS aktif secara otomatis. Pilih subdomain langsung untuk performa tercepat atau gunakan jalur path REST v1.'
-                  : 'Every NurDB vault automatically exposes three HTTPS routes. Use the dedicated subdomain for lowest latency or the REST v1 path gateway.'}
+                  ? 'Setiap vault NurDB memiliki dua rute HTTPS aktif secara otomatis. Pilih subdomain langsung pada nurdb.tech untuk performa tercepat atau gunakan jalur path REST v1.'
+                  : 'Every NurDB vault automatically exposes two HTTPS routes. Use the dedicated nurdb.tech subdomain for lowest latency or the REST v1 path gateway.'}
               </p>
 
               <div className="grid gap-3">

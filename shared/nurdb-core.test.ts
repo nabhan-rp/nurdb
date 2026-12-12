@@ -100,9 +100,9 @@ test('3-tier composite ID (<apps_id>-<project_id>-<nurdb_uuid>) validates, compo
   assert.equal(parsed.projectId, 'kedaikopi');
   assert.equal(parsed.nurdbUuid, 'a7f9c2d1');
 
-  // Enforce DNS 57-char composite limit (so <id>-nurdb.vz.gay <= 63)
+  // Enforce RFC 1035 63-char DNS label limit for <id>.nurdb.tech
   const tooLong = composeVaultCompositeId({
-    appsId: 'aplikasi-super-panjang-sekali',
+    appsId: 'aplikasi-super-panjang-sekali-banget',
     projectId: 'proyekpanjangbanget1',
     nurdbUuid: 'a7f9c2d199',
   });

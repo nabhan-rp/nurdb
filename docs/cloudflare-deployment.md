@@ -13,7 +13,7 @@ Repositori ini menggunakan pola monorepo Workers Builds agar UI Next.js tetap be
 | **Deploy Command** | `npx wrangler deploy` | `npx wrangler deploy` |
 | **Build Watch Paths (Include)** | `*` | `engine/**`, `shared/**` |
 | **Build Watch Paths (Exclude)** | `engine/**` | *(kosong)* |
-| **Konfigurasi Wrangler** | `wrangler.jsonc` | `engine/wrangler.jsonc` |
+| **Konfigurasi Wrangler** | `wrangler.toml` | `engine/wrangler.toml` |
 
 ## 1. Membuat Resource Cloudflare (D1, KV, R2)
 
@@ -29,14 +29,14 @@ npx wrangler kv namespace create NURDB_TOKEN_KV
 npx wrangler r2 bucket create vznurdb-vaults
 ```
 
-Salin `database_id` D1 dan `id` KV ke `wrangler.jsonc` serta `engine/wrangler.jsonc`.
+Salin `database_id` D1 dan `id` KV ke `wrangler.toml` serta `engine/wrangler.toml`.
 
 ## 2. Konfigurasi Wildcard DNS (`*.nurdb.tech`)
 
 Agar SSL gratis Universal SSL Cloudflare mencakup seluruh subdomain vault `<vault-id>.nurdb.tech`:
 1. Pastikan seluruh ID vault menggunakan pemisah tanda hubung (`-`), bukan titik (`.`).
 2. Pada zona DNS `nurdb.tech`, tambahkan record `AAAA` dengan nama `*` mengarah ke `100::` dengan status **Proxied**.
-3. Gunakan `routes` di `engine/wrangler.jsonc` (`*.nurdb.tech/*` dan `*-nurdb.vz.gay/*`).
+3. Gunakan `routes` di `engine/wrangler.toml` (`*.nurdb.tech/*` pada zona `nurdb.tech`) agar zona `vz.gay` tetap bersih hanya untuk dashboard `nurdb.vz.gay/*`.
 
 ## 3. Secrets Produksi (Wajib Sama antara Kedua Worker)
 
@@ -48,8 +48,8 @@ npx wrangler secret put NURDB_INTERNAL_RPC_SECRET
 npx wrangler secret put VZACCOUNTS_CLIENT_SECRET
 
 # Pada Worker vznurdb-engine (/engine)
-npx wrangler secret put NURDB_TOKEN_SIGNING_SECRET -c engine/wrangler.jsonc
-npx wrangler secret put NURDB_INTERNAL_RPC_SECRET -c engine/wrangler.jsonc
+npx wrangler secret put NURDB_TOKEN_SIGNING_SECRET -c engine/wrangler.toml
+npx wrangler secret put NURDB_INTERNAL_RPC_SECRET -c engine/wrangler.toml
 ```
 
 ## 4. Integrasi OIDC `accounts.vz.gay`

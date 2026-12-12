@@ -1291,12 +1291,9 @@ export function ConsoleDashboard() {
                   className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm text-slate-900 outline-none focus:border-[#2563EB] dark:border-[#2A303E] dark:bg-[#0E1117] dark:text-white"
                 />
                 {appEndpointPreview ? (
-                  <div className="mt-1.5 space-y-0.5 font-mono text-[11px]">
+                  <div className="mt-1.5 font-mono text-[11px]">
                     <div className="truncate font-semibold text-[#2563EB] dark:text-[#60A5FA]">
                       {appEndpointPreview.tenantHost}
-                    </div>
-                    <div className="truncate text-slate-500 dark:text-[#9CA3AF]">
-                      {appEndpointPreview.legacySubdomain}
                     </div>
                   </div>
                 ) : (

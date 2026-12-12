@@ -1,0 +1,38 @@
+name = "vznurdb-engine"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "*.nurdb.tech/*"
+zone_name = "nurdb.tech"
+
+[limits]
+cpu_ms = 30000
+
+[[durable_objects.bindings]]
+name = "NUR_VAULT"
+class_name = "NurVaultDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NurVaultDO"]
+
+[[r2_buckets]]
+binding = "NURDB_SNAPSHOTS_R2"
+bucket_name = "vznurdb-vaults"
+
+# Aktifkan setelah membuat KV namespace (atau isi ID KV dari dashboard Cloudflare):
+ [[kv_namespaces]]
+ binding = "NURDB_TOKEN_KV"
+ id = "23c6484b60d840848bedff15bdec44bc"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+persist = true

@@ -135,7 +135,7 @@ export function VaultOverviewTab({ vault, branchCount }: VaultOverviewTabProps) 
         <div className="mt-4 space-y-2.5">
           {[
             { id: 'primary', label: 'Primary Endpoint', url: endpoints.tenantHost },
-            { id: 'alias', label: 'vz.gay Alias', url: endpoints.legacySubdomain },
+            { id: 'query', label: 'Query Endpoint', url: endpoints.queryEndpoint },
             { id: 'path', label: 'REST v1 Path', url: endpoints.restBase },
           ].map((ep) => (
             <div

@@ -238,7 +238,7 @@ export const DEFAULT_DIALECT_RULES: VaultDialectRule[] = [
   { alias: 'BATAS', standard: 'LIMIT' },
 ];
 
-export const MAX_COMPOSITE_VAULT_ID_LEN = 57; // Keeps both <id>.nurdb.tech and <id>-nurdb.vz.gay <= 63 DNS label chars
+export const MAX_COMPOSITE_VAULT_ID_LEN = 63; // Full RFC 1035 DNS label limit for <id>.nurdb.tech
 const NURDB_UUID_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
 
 export function validateVaultId(raw: string): {
@@ -514,7 +514,6 @@ export function buildVaultEndpoints(
 ) {
   return {
     tenantHost: `https://${vaultId}.${dataDomain}`,
-    legacySubdomain: `https://${vaultId}-nurdb.vz.gay`,
     restBase: `https://${controlDomain}/v1/${vaultId}`,
     queryEndpoint: `https://${vaultId}.${dataDomain}/v1/query`,
   };

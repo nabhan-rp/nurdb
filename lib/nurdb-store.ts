@@ -680,7 +680,7 @@ export function createVaultRecord(
       INVALID_PROJECT_ID: 'Project ID tidak valid.',
       INVALID_UUID: 'Identitas nurdb_uuid tidak valid.',
       COMPOSITE_TOO_LONG:
-        'Gabungan <apps_id>-<project_id>-<nurdb_uuid> melebihi batas maksimum 57 karakter subdomain DNS.',
+        'Gabungan <apps_id>-<project_id>-<nurdb_uuid> melebihi batas maksimum 63 karakter subdomain DNS.',
       INVALID_COMPOSITE: 'Format subdomain gabungan tidak valid.',
     };
     return { ok: false, error: msgMap[composite.errorCode!], status: 400 };
@@ -799,7 +799,7 @@ export function createCowBranch(
       ok: false,
       error:
         composite.errorCode === 'COMPOSITE_TOO_LONG'
-          ? 'Nama cabang terlalu panjang untuk batas subdomain DNS (maks. 57 karakter).'
+          ? 'Nama cabang terlalu panjang untuk batas subdomain DNS (maks. 63 karakter).'
           : 'Kombinasi Apps ID cabang tidak valid.',
       status: 400,
     };

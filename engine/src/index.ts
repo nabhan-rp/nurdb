@@ -1,5 +1,5 @@
 /**
- * vznurdb-engine — Pure Cloudflare Worker Data Plane Router (`*.nurdb.tech` & `*-nurdb.vz.gay`).
+ * vznurdb-engine — Pure Cloudflare Worker Data Plane Router (`*.nurdb.tech`).
  *
  * Security & Anti-Ghost-Vault Guarantees:
  * - Parses 3-tier composite hostname `<apps_id>-<project_id>-<nurdb_uuid>.nurdb.tech`.
@@ -30,13 +30,7 @@ function extractVaultIdFromRequest(request: Request): { vaultId: string | null; 
     return { vaultId: sub, rewrittenPath: url.pathname };
   }
 
-  // Pattern 2: <apps_id>-<project_id>-<nurdb_uuid>-nurdb.vz.gay
-  if (host.endsWith('-nurdb.vz.gay')) {
-    const sub = host.slice(0, -'-nurdb.vz.gay'.length);
-    return { vaultId: sub, rewrittenPath: url.pathname };
-  }
-
-  // Pattern 3: Service Binding / path-based /v1/<apps_id>-<project_id>-<nurdb_uuid>/...
+  // Pattern 2: Service Binding / path-based /v1/<apps_id>-<project_id>-<nurdb_uuid>/...
   const pathMatch = url.pathname.match(/^\/v1\/([a-z0-9-]+)(\/.*)?$/i);
   if (pathMatch) {
     return {
