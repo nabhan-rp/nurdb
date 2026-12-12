@@ -35,36 +35,38 @@ VZACCOUNTS_ISSUER = "https://accounts.vz.gay"
 VZACCOUNTS_CLIENT_ID = "vznurdb"
 VZDASHBOARD_URL = "https://myaccount.vz.gay"
 
-# Aktifkan binding di bawah ini setelah resource D1, KV, dan vznurdb-engine tersedia:
- [[d1_databases]]
- binding = "NURDB_META_DB"
- database_name = "vznurdb-db"
- database_id = "91c2b8ca-3dfe-4be1-a058-e3be345c48e6"
+# Secrets (atur melalui Cloudflare Dashboard -> Settings -> Variables & Secrets / `wrangler secret put`):
+# - SESSION_SECRET (atau NURDB_SESSION_SECRET; fallback otomatis ke INTERNAL_RPC_SECRET jika diisi)
+# - INTERNAL_RPC_SECRET (standar tunggal RPC internal ekosistem VZ)
+# - NURDB_TOKEN_SIGNING_SECRET (penandatangan token HMAC-SHA256 Data Plane)
+# Catatan: komunikasi vznurdb <-> vzaccounts memakai Service Binding VZACCOUNTS (bebas Error 1042, tidak butuh secret bersama tambahan).
 
- [[kv_namespaces]]
- binding = "NURDB_TOKEN_KV"
- id = "23c6484b60d840848bedff15bdec44bc"
+[[d1_databases]]
+binding = "NURDB_META_DB"
+database_name = "vznurdb-db"
+database_id = "91c2b8ca-3dfe-4be1-a058-e3be345c48e6"
 
- [[r2_buckets]]
- binding = "NURDB_SNAPSHOTS_R2"
- bucket_name = "vznurdb-vaults"
+[[kv_namespaces]]
+binding = "NURDB_TOKEN_KV"
+id = "23c6484b60d840848bedff15bdec44bc"
 
- [[durable_objects.bindings]]
- name = "NUR_VAULT"
- class_name = "NurVaultDO"
- script_name = "vznurdb-engine"
+[[r2_buckets]]
+binding = "NURDB_SNAPSHOTS_R2"
+bucket_name = "vznurdb-vaults"
 
- [[services]]
- binding = "VZACCOUNTS"
- service = "vzaccounts"
+[[durable_objects.bindings]]
+name = "NUR_VAULT"
+class_name = "NurVaultDO"
+script_name = "vznurdb-engine"
 
- [[services]]
- binding = "VZDASHBOARD"
- service = "vzdashboard"
-#
+[[services]]
+binding = "VZACCOUNTS"
+service = "vzaccounts"
+
+[[services]]
+binding = "VZDASHBOARD"
+service = "vzdashboard"
+
 # [[services]]
 # binding = "NURDB_ENGINE"
 # service = "vznurdb-engine"
-
-
-

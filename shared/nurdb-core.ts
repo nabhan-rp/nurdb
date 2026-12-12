@@ -529,11 +529,11 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
-export function base64UrlToBytes(input: string): Uint8Array {
+export function base64UrlToBytes(input: string): Uint8Array<ArrayBuffer> {
   const padded = input.replace(/-/g, '+').replace(/_/g, '/');
   const padLen = (4 - (padded.length % 4)) % 4;
   const binary = atob(padded + '='.repeat(padLen));
-  const out = new Uint8Array(binary.length);
+  const out = new Uint8Array(new ArrayBuffer(binary.length));
   for (let i = 0; i < binary.length; i += 1) {
     out[i] = binary.charCodeAt(i);
   }
@@ -685,7 +685,8 @@ export async function generatePkcePair(): Promise<{
   verifier: string;
   challenge: string;
 }> {
-  const verifier = randomTokenString(32);
+  // 48 bytes -> 64 base64url chars (squarely inside RFC 7636 43-128 char requirement)
+  const verifier = randomTokenString(48);
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
   const challenge = bytesToBase64Url(new Uint8Array(digest));
   return { verifier, challenge };
@@ -697,6 +698,7 @@ export function buildVzAccountsAuthorizeUrl(params: {
   redirectUri: string;
   state: string;
   codeChallenge: string;
+  nonce?: string;
   scope?: string;
 }): string {
   const base = (params.issuer || 'https://accounts.vz.gay').replace(/\/+$/, '');
@@ -708,6 +710,9 @@ export function buildVzAccountsAuthorizeUrl(params: {
   url.searchParams.set('state', params.state);
   url.searchParams.set('code_challenge', params.codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
+  if (params.nonce) {
+    url.searchParams.set('nonce', params.nonce);
+  }
   return url.toString();
 }
 

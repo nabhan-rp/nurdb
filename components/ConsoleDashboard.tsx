@@ -44,7 +44,7 @@ import { ConsoleShell } from './ConsoleShell';
 type FilterTab = 'all' | 'permanent' | 'branch' | 'ephemeral';
 
 export function ConsoleDashboard() {
-  const { lang, user, sessionLoading, signInWorkspace } = useApp();
+  const { lang, user, sessionLoading, demoWorkspaceEnabled, signInWorkspace } = useApp();
   const t = COPY[lang];
   const router = useRouter();
 
@@ -254,12 +254,32 @@ export function ConsoleDashboard() {
     [appCompositeValidation]
   );
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const authErr = params.get('auth_error');
+    if (!authErr) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      setErrorMsg(
+        lang === 'id'
+          ? 'Verifikasi masuk Akun VZ belum selesai atau sesi kedaluwarsa. Silakan coba masuk kembali.'
+          : 'VZ Account sign-in could not be completed or expired. Please try signing in again.'
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [lang]);
+
   const handleQuickWorkspace = async () => {
+    if (!demoWorkspaceEnabled) return;
     setSigningIn(true);
     const ok = await signInWorkspace();
     setSigningIn(false);
     if (!ok) {
-      setErrorMsg('Gagal membuka ruang kerja. Coba muat ulang halaman.');
+      setErrorMsg('Masuk dengan Akun VZ terverifikasi diperlukan.');
     }
   };
 
@@ -525,21 +545,23 @@ export function ConsoleDashboard() {
               <span>{t.console.signInVzBtn}</span>
             </a>
 
-            <button
-              type="button"
-              disabled={signingIn}
-              onClick={handleQuickWorkspace}
-              className="flex h-11 w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-60 dark:border-[#2A303E] dark:bg-[#171B24] dark:text-slate-100 dark:hover:bg-[#1F2430]"
-            >
-              <KeyRound className="h-4 w-4" />
-              <span>
-                {signingIn
-                  ? lang === 'id'
-                    ? 'Membuka...'
-                    : 'Opening...'
-                  : t.console.quickWorkspaceBtn}
-              </span>
-            </button>
+            {demoWorkspaceEnabled && (
+              <button
+                type="button"
+                disabled={signingIn}
+                onClick={handleQuickWorkspace}
+                className="flex h-11 w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-60 dark:border-[#2A303E] dark:bg-[#171B24] dark:text-slate-100 dark:hover:bg-[#1F2430]"
+              >
+                <KeyRound className="h-4 w-4" />
+                <span>
+                  {signingIn
+                    ? lang === 'id'
+                      ? 'Membuka...'
+                      : 'Opening...'
+                    : t.console.quickWorkspaceBtn}
+                </span>
+              </button>
+            )}
           </div>
 
           <div className="mt-6 border-t border-slate-200 pt-4 text-xs text-slate-500 dark:border-[#232732] dark:text-[#9CA3AF]">

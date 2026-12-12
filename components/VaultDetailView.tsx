@@ -51,7 +51,7 @@ type StudioTabId =
   | 'portable';
 
 export function VaultDetailView({ vaultId }: { vaultId: string }) {
-  const { lang, user, sessionLoading, signInWorkspace } = useApp();
+  const { lang, user, sessionLoading, demoWorkspaceEnabled, signInWorkspace } = useApp();
   const [account, setAccount] = useState<NurAccountProfile | null>(null);
   const [projects, setProjects] = useState<NurProjectSummary[]>([]);
   const [vault, setVault] = useState<VaultRecord | null>(null);
@@ -113,11 +113,17 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
   useEffect(() => {
     let cancelled = false;
     if (!user) {
-      if (!sessionLoading) {
-        queueMicrotask(() => {
-          if (!cancelled) setLoading(false);
-        });
-      }
+      queueMicrotask(() => {
+        if (!cancelled) {
+          setAccount(null);
+          setProjects([]);
+          setAllVaults([]);
+          setVault(null);
+          setBranches([]);
+          setErrorMsg(null);
+          if (!sessionLoading) setLoading(false);
+        }
+      });
       return () => {
         cancelled = true;
       };
@@ -239,13 +245,15 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
             >
               {lang === 'id' ? 'Masuk dengan Akun VZ' : 'Sign in with VZ Account'}
             </a>
-            <button
-              type="button"
-              onClick={() => void signInWorkspace()}
-              className="inline-flex h-10 items-center justify-center rounded-lg border border-slate-300 text-xs font-semibold text-slate-800 dark:border-[#2A303E] dark:text-slate-100"
-            >
-              {lang === 'id' ? 'Buka Ruang Kerja Cepat' : 'Open Quick Workspace'}
-            </button>
+            {demoWorkspaceEnabled && (
+              <button
+                type="button"
+                onClick={() => void signInWorkspace()}
+                className="inline-flex h-10 items-center justify-center rounded-lg border border-slate-300 text-xs font-semibold text-slate-800 dark:border-[#2A303E] dark:text-slate-100"
+              >
+                {lang === 'id' ? 'Buka Ruang Kerja Cepat' : 'Open Quick Workspace'}
+              </button>
+            )}
           </div>
         </div>
       </ConsoleShell>

@@ -523,6 +523,16 @@ export function createProjectRecord(
   }
 
   const store = getStore();
+  const ownedProjectCount = Array.from(store.projects.values()).filter(
+    (p) => p.ownerSub === ownerSub
+  ).length;
+  if (ownedProjectCount >= 20) {
+    return {
+      ok: false,
+      error: 'Batas kuota Project per akun telah tercapai (maks. 20 Project).',
+      status: 429,
+    };
+  }
   const key = projectKey(ownerSub, idCheck.normalized);
   if (store.projects.has(key)) {
     return {
@@ -663,6 +673,16 @@ export function createVaultRecord(
   }
 
   const store = getStore();
+  const ownedVaultCount = Array.from(store.vaults.values()).filter(
+    (v) => v.ownerSub === ownerSub
+  ).length;
+  if (ownedVaultCount >= 50) {
+    return {
+      ok: false,
+      error: 'Batas kuota database per akun telah tercapai (maks. 50 database).',
+      status: 429,
+    };
+  }
   const project = store.projects.get(projectKey(ownerSub, input.projectId.trim().toLowerCase()));
   if (!project) {
     return { ok: false, error: 'Project tidak ditemukan. Buat Project terlebih dahulu.', status: 404 };
@@ -774,6 +794,16 @@ export function createCowBranch(
   }
 
   const store = getStore();
+  const ownedVaultCount = Array.from(store.vaults.values()).filter(
+    (v) => v.ownerSub === ownerSub
+  ).length;
+  if (ownedVaultCount >= 50) {
+    return {
+      ok: false,
+      error: 'Batas kuota database & cabang per akun telah tercapai (maks. 50 database).',
+      status: 429,
+    };
+  }
   const parent = getOwnedVault(ownerSub, parentVaultId);
   if (!parent) {
     return { ok: false, error: 'Database induk tidak ditemukan.', status: 404 };

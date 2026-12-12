@@ -82,12 +82,13 @@ const worker = {
 
     // Check internal Control Plane RPC authorization first
     const internalSecret = request.headers.get('X-NurDB-Internal-Secret');
+    const expectedRpcSecret = env.INTERNAL_RPC_SECRET || env.NURDB_INTERNAL_RPC_SECRET;
     let isInternal = false;
     let tokenRole: 'secret' | 'publishable' = 'publishable';
 
-    if (internalSecret && env.NURDB_INTERNAL_RPC_SECRET) {
+    if (internalSecret && expectedRpcSecret) {
       const a = new TextEncoder().encode(internalSecret);
-      const b = new TextEncoder().encode(env.NURDB_INTERNAL_RPC_SECRET);
+      const b = new TextEncoder().encode(expectedRpcSecret);
       if (constantTimeEqual(a, b)) {
         isInternal = true;
         tokenRole = 'secret';

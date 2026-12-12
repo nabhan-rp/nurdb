@@ -32,6 +32,7 @@ export interface EngineEnv {
     delete(key: string): Promise<void>;
   };
   NURDB_TOKEN_SIGNING_SECRET?: string;
+  INTERNAL_RPC_SECRET?: string;
   NURDB_INTERNAL_RPC_SECRET?: string;
 }
 

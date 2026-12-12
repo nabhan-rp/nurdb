@@ -20,6 +20,7 @@ interface AppContextValue {
   resolvedDark: boolean;
   user: ClientUserSession | null;
   sessionLoading: boolean;
+  demoWorkspaceEnabled: boolean;
   refreshSession: () => Promise<void>;
   signInWorkspace: () => Promise<boolean>;
   signOut: () => Promise<void>;
@@ -36,6 +37,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   const [resolvedDark, setResolvedDark] = useState<boolean>(true);
   const [user, setUser] = useState<ClientUserSession | null>(null);
   const [sessionLoading, setSessionLoading] = useState<boolean>(true);
+  const [demoWorkspaceEnabled, setDemoWorkspaceEnabled] = useState<boolean>(false);
 
   useEffect(() => {
     let active = true;
@@ -111,13 +113,17 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
       if (res.ok) {
         const data = (await res.json()) as {
           authenticated?: boolean;
+          demoWorkspaceEnabled?: boolean;
           user?: ClientUserSession | null;
         };
+        setDemoWorkspaceEnabled(Boolean(data.demoWorkspaceEnabled));
         setUser(data.authenticated && data.user ? data.user : null);
       } else {
+        setDemoWorkspaceEnabled(false);
         setUser(null);
       }
     } catch {
+      setDemoWorkspaceEnabled(false);
       setUser(null);
     } finally {
       setSessionLoading(false);
@@ -136,14 +142,20 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
         if (res.ok) {
           const data = (await res.json()) as {
             authenticated?: boolean;
+            demoWorkspaceEnabled?: boolean;
             user?: ClientUserSession | null;
           };
+          setDemoWorkspaceEnabled(Boolean(data.demoWorkspaceEnabled));
           setUser(data.authenticated && data.user ? data.user : null);
         } else {
+          setDemoWorkspaceEnabled(false);
           setUser(null);
         }
       } catch {
-        if (!cancelled) setUser(null);
+        if (!cancelled) {
+          setDemoWorkspaceEnabled(false);
+          setUser(null);
+        }
       } finally {
         if (!cancelled) setSessionLoading(false);
       }
@@ -154,6 +166,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   }, []);
 
   const signInWorkspace = useCallback(async (): Promise<boolean> => {
+    if (!demoWorkspaceEnabled) return false;
     try {
       const res = await fetch('/api/auth/workspace', {
         method: 'POST',
@@ -175,7 +188,38 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     } catch {
       return false;
     }
-  }, [refreshSession]);
+  }, [demoWorkspaceEnabled, refreshSession]);
+
+  useEffect(() => {
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel('nurdb_auth');
+        channel.onmessage = (evt) => {
+          if (evt.data?.type === 'logout') {
+            setUser(null);
+          }
+        };
+      }
+    } catch {
+      // Ignore environments without BroadcastChannel
+    }
+
+    const onStorage = (evt: StorageEvent) => {
+      if (evt.key === 'nurdb_auth_logout_ts') {
+        setUser(null);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      try {
+        channel?.close();
+      } catch {
+        // Ignore close error
+      }
+    };
+  }, []);
 
   const signOut = useCallback(async () => {
     try {
@@ -186,6 +230,16 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
       });
     } finally {
       setUser(null);
+      try {
+        window.localStorage.setItem('nurdb_auth_logout_ts', String(Date.now()));
+        if (typeof BroadcastChannel !== 'undefined') {
+          const ch = new BroadcastChannel('nurdb_auth');
+          ch.postMessage({ type: 'logout' });
+          ch.close();
+        }
+      } catch {
+        // Ignore storage / BroadcastChannel restrictions
+      }
     }
   }, []);
 
@@ -199,6 +253,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
         resolvedDark,
         user,
         sessionLoading,
+        demoWorkspaceEnabled,
         refreshSession,
         signInWorkspace,
         signOut,
