@@ -1,6 +1,12 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+:root {
+  --font-jakarta: "Plus Jakarta Sans";
+  --font-dm-sans: "DM Sans";
+  --font-jetbrains-mono: "JetBrains Mono";
+}
+
 @theme inline {
   --font-display: var(--font-jakarta), -apple-system, BlinkMacSystemFont, sans-serif;
   --font-sans: var(--font-dm-sans), -apple-system, BlinkMacSystemFont, sans-serif;
