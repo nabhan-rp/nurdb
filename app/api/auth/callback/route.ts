@@ -13,6 +13,7 @@ import {
   exchangeVzAuthorizationCode,
   fetchVzUserInfo,
   normalizeIssuer,
+  resolveCloudflareEnv,
   verifyVzIdTokenEs256,
   type VerifiedVzIdTokenClaims,
   type VzUserInfoProfile,
@@ -54,9 +55,20 @@ export async function GET(req: NextRequest) {
     return redirectWithClearedState(req, `${origin}/console?auth_error=state_mismatch`);
   }
 
-  const issuer = normalizeIssuer(process.env.VZACCOUNTS_ISSUER);
-  const clientId = (process.env.VZACCOUNTS_CLIENT_ID || 'vznurdb').trim();
-  const clientSecret = (process.env.VZACCOUNTS_CLIENT_SECRET || '').trim();
+  const cfEnv = await resolveCloudflareEnv();
+  const issuer = normalizeIssuer(
+    process.env.VZACCOUNTS_ISSUER ||
+      (typeof cfEnv?.VZACCOUNTS_ISSUER === 'string' ? cfEnv.VZACCOUNTS_ISSUER : undefined)
+  );
+  const clientId = (
+    process.env.VZACCOUNTS_CLIENT_ID ||
+    (typeof cfEnv?.VZACCOUNTS_CLIENT_ID === 'string' ? cfEnv.VZACCOUNTS_CLIENT_ID : '') ||
+    'vznurdb'
+  ).trim();
+  const clientSecret = (
+    process.env.VZACCOUNTS_CLIENT_SECRET ||
+    (typeof cfEnv?.VZACCOUNTS_CLIENT_SECRET === 'string' ? cfEnv.VZACCOUNTS_CLIENT_SECRET : '')
+  ).trim();
 
   try {
     // 1. Exchange authorization code via VZACCOUNTS Service Binding (eliminates CF Error 1042)

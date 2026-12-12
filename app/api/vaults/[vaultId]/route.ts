@@ -17,13 +17,16 @@ export async function GET(req: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
   const { vaultId } = await context.params;
-  const vault = getOwnedVault(session.sub, vaultId);
+  const vault = await getOwnedVault(session.sub, vaultId);
   if (!vault) {
     return NextResponse.json({ error: 'Database tidak ditemukan.' }, { status: 404 });
   }
-  const branches = getVaultBranches(session.sub, vault.id);
-  const account = getNurAccountProfile(session.sub);
-  return NextResponse.json({ account, vault, branches });
+  const branches = await getVaultBranches(session.sub, vault.id);
+  const account = await getNurAccountProfile(session.sub);
+  return NextResponse.json(
+    { account, vault, branches },
+    { headers: { 'Cache-Control': 'no-store' } }
+  );
 }
 
 export async function PATCH(req: NextRequest, context: RouteContext) {
@@ -43,7 +46,7 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: 'Payload JSON tidak valid.' }, { status: 400 });
   }
 
-  const res = updateVaultSettings(session.sub, vaultId, {
+  const res = await updateVaultSettings(session.sub, vaultId, {
     name: typeof body.name === 'string' ? body.name : undefined,
     description: typeof body.description === 'string' ? body.description : undefined,
     dialectEnabled: typeof body.dialectEnabled === 'boolean' ? body.dialectEnabled : undefined,
@@ -67,7 +70,7 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
   const { vaultId } = await context.params;
-  const res = deleteVaultRecord(session.sub, vaultId);
+  const res = await deleteVaultRecord(session.sub, vaultId);
   if (!res.ok) {
     return NextResponse.json({ error: res.error }, { status: res.status });
   }

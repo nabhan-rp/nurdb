@@ -9,6 +9,7 @@ import {
   createSignedOidcState,
   resolvePublicOrigin,
 } from '@/lib/server-auth';
+import { normalizeIssuer, resolveCloudflareEnv } from '@/lib/vz-accounts';
 
 export async function GET(req: NextRequest) {
   const origin = resolvePublicOrigin(req);
@@ -25,9 +26,20 @@ export async function GET(req: NextRequest) {
     return NextResponse.redirect(`${origin}/console?auth_error=auth_unavailable`, 302);
   }
 
+  const cfEnv = await resolveCloudflareEnv();
+  const issuer = normalizeIssuer(
+    process.env.VZACCOUNTS_ISSUER ||
+      (typeof cfEnv?.VZACCOUNTS_ISSUER === 'string' ? cfEnv.VZACCOUNTS_ISSUER : undefined)
+  );
+  const clientId = (
+    process.env.VZACCOUNTS_CLIENT_ID ||
+    (typeof cfEnv?.VZACCOUNTS_CLIENT_ID === 'string' ? cfEnv.VZACCOUNTS_CLIENT_ID : '') ||
+    'vznurdb'
+  ).trim();
+
   const authorizeUrl = buildVzAccountsAuthorizeUrl({
-    issuer: process.env.VZACCOUNTS_ISSUER || 'https://accounts.vz.gay',
-    clientId: process.env.VZACCOUNTS_CLIENT_ID || 'vznurdb',
+    issuer,
+    clientId,
     redirectUri,
     state,
     nonce,

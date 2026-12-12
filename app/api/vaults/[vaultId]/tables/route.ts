@@ -24,7 +24,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
 
   const actionType = body.type;
   if (actionType === 'create_table') {
-    const res = mutateVaultTable(session.sub, vaultId, {
+    const res = await mutateVaultTable(session.sub, vaultId, {
       type: 'create_table',
       name: typeof body.name === 'string' ? body.name : '',
       description: typeof body.description === 'string' ? body.description : '',
@@ -35,7 +35,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
   }
 
   if (actionType === 'insert_row') {
-    const res = mutateVaultTable(session.sub, vaultId, {
+    const res = await mutateVaultTable(session.sub, vaultId, {
       type: 'insert_row',
       tableName: typeof body.tableName === 'string' ? body.tableName : '',
       row: (body.row && typeof body.row === 'object' ? body.row : {}) as Record<string, unknown>,
@@ -45,7 +45,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
   }
 
   if (actionType === 'update_row') {
-    const res = mutateVaultTable(session.sub, vaultId, {
+    const res = await mutateVaultTable(session.sub, vaultId, {
       type: 'update_row',
       tableName: typeof body.tableName === 'string' ? body.tableName : '',
       rowIndex: Number(body.rowIndex),
@@ -56,7 +56,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
   }
 
   if (actionType === 'delete_row') {
-    const res = mutateVaultTable(session.sub, vaultId, {
+    const res = await mutateVaultTable(session.sub, vaultId, {
       type: 'delete_row',
       tableName: typeof body.tableName === 'string' ? body.tableName : '',
       rowIndex: Number(body.rowIndex),
@@ -66,7 +66,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
   }
 
   if (actionType === 'update_policy') {
-    const res = mutateVaultTable(session.sub, vaultId, {
+    const res = await mutateVaultTable(session.sub, vaultId, {
       type: 'update_policy',
       tableName: typeof body.tableName === 'string' ? body.tableName : '',
       publicRead: Boolean(body.publicRead),

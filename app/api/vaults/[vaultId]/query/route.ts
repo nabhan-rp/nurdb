@@ -24,7 +24,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
   const sql = typeof body.sql === 'string' ? body.sql : '';
   const useDialect = typeof body.useDialect === 'boolean' ? body.useDialect : undefined;
 
-  const outcome = runConsoleQuery(session.sub, vaultId, sql, useDialect);
+  const outcome = await runConsoleQuery(session.sub, vaultId, sql, useDialect);
   if (!outcome.ok) {
     return NextResponse.json(
       { error: outcome.error, code: outcome.code },
@@ -32,7 +32,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
     );
   }
 
-  const vault = getOwnedVault(session.sub, vaultId);
+  const vault = await getOwnedVault(session.sub, vaultId);
   return NextResponse.json({
     result: outcome.result,
     metrics: outcome.metrics,

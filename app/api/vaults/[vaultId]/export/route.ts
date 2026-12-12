@@ -11,7 +11,7 @@ export async function GET(req: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
   const { vaultId } = await context.params;
-  const vault = getOwnedVault(session.sub, vaultId);
+  const vault = await getOwnedVault(session.sub, vaultId);
   if (!vault) {
     return NextResponse.json({ error: 'Vault tidak ditemukan.' }, { status: 404 });
   }

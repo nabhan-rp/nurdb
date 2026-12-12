@@ -32,7 +32,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
   if (!res.ok) {
     return NextResponse.json({ error: res.error }, { status: res.status });
   }
-  const vault = getOwnedVault(session.sub, vaultId);
+  const vault = await getOwnedVault(session.sub, vaultId);
   return NextResponse.json(
     {
       token: res.token,
@@ -66,10 +66,10 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: 'ID token wajib disertakan.' }, { status: 400 });
   }
 
-  const ok = revokeVaultApiToken(session.sub, vaultId, tokenId);
+  const ok = await revokeVaultApiToken(session.sub, vaultId, tokenId);
   if (!ok) {
     return NextResponse.json({ error: 'Token tidak ditemukan.' }, { status: 404 });
   }
-  const vault = getOwnedVault(session.sub, vaultId);
+  const vault = await getOwnedVault(session.sub, vaultId);
   return NextResponse.json({ revoked: true, vault });
 }

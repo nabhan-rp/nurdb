@@ -64,18 +64,32 @@ export function normalizeIssuer(issuer?: string): string {
     .replace(/\/+$/, '');
 }
 
+const CLOUDFLARE_CONTEXT_SYMBOL = Symbol.for('__cloudflare-context__');
+
 /**
- * Resolves the Cloudflare Workers `env` object from `@opennextjs/cloudflare`
+ * Resolves the Cloudflare Workers `env` object from OpenNext's AsyncLocalStorage
+ * context (`Symbol.for('__cloudflare-context__')`) or `@opennextjs/cloudflare`
  * when running on Cloudflare Workers. Returns `undefined` safely in local Node.js/dev/test.
  */
 export async function resolveCloudflareEnv(): Promise<Record<string, unknown> | undefined> {
+  const directCtx = (
+    globalThis as unknown as Record<symbol, { env?: Record<string, unknown> } | undefined>
+  )[CLOUDFLARE_CONTEXT_SYMBOL];
+  if (directCtx?.env && typeof directCtx.env === 'object') {
+    return directCtx.env;
+  }
+
+  // Avoid booting Wrangler getPlatformProxy() in local Node.js dev/test when no Worker context exists
+  if (process.env.NODE_ENV !== 'production') {
+    return undefined;
+  }
+
   try {
     const mod = await import('@opennextjs/cloudflare');
     if (typeof mod.getCloudflareContext !== 'function') return undefined;
     const ctx = await mod.getCloudflareContext({ async: true });
     return ctx?.env as Record<string, unknown> | undefined;
   } catch {
-    // Running outside OpenNext / Cloudflare Workers runtime (local Next.js or node:test)
     return undefined;
   }
 }

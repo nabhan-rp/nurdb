@@ -12,9 +12,9 @@ export async function GET(req: NextRequest) {
   if (!session) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
-  const account = getNurAccountProfile(session.sub);
-  const projects = listProjectsForOwner(session.sub);
-  return NextResponse.json({ account, projects });
+  const account = await getNurAccountProfile(session.sub);
+  const projects = await listProjectsForOwner(session.sub);
+  return NextResponse.json({ account, projects }, { headers: { 'Cache-Control': 'no-store' } });
 }
 
 export async function POST(req: NextRequest) {
@@ -33,7 +33,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Payload JSON tidak valid.' }, { status: 400 });
   }
 
-  const res = createProjectRecord(session.sub, {
+  const res = await createProjectRecord(session.sub, {
     projectId: typeof body.projectId === 'string' ? body.projectId : '',
     name: typeof body.name === 'string' ? body.name : '',
     description: typeof body.description === 'string' ? body.description : '',
@@ -68,7 +68,7 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ error: 'Parameter projectId wajib diisi.' }, { status: 400 });
   }
 
-  const res = deleteProjectRecord(session.sub, projectId);
+  const res = await deleteProjectRecord(session.sub, projectId);
   if (!res.ok) {
     return NextResponse.json({ error: res.error }, { status: res.status });
   }

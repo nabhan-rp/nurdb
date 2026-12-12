@@ -14,14 +14,17 @@ export async function GET(req: NextRequest) {
   if (!session) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
-  const account = getNurAccountProfile(session.sub);
-  const projects = listProjectsForOwner(session.sub);
-  const vaults = listVaultSummaries(session.sub);
-  return NextResponse.json({
-    account,
-    projectCount: projects.length,
-    vaultCount: vaults.length,
-  });
+  const account = await getNurAccountProfile(session.sub);
+  const projects = await listProjectsForOwner(session.sub);
+  const vaults = await listVaultSummaries(session.sub);
+  return NextResponse.json(
+    {
+      account,
+      projectCount: projects.length,
+      vaultCount: vaults.length,
+    },
+    { headers: { 'Cache-Control': 'no-store' } }
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -43,7 +46,7 @@ export async function POST(req: NextRequest) {
   const action = typeof body.action === 'string' ? body.action : 'activate';
 
   if (action === 'suspend' || action === 'hold') {
-    const res = suspendNurAccount(session.sub);
+    const res = await suspendNurAccount(session.sub);
     if (!res.ok) {
       return NextResponse.json({ error: res.error }, { status: res.status });
     }
@@ -51,7 +54,7 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === 'activate' || action === 'reactivate') {
-    const res = activateNurAccount(session.sub);
+    const res = await activateNurAccount(session.sub);
     return NextResponse.json(
       {
         account: res.account,
@@ -73,7 +76,7 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
 
-  const res = deleteNurAccount(session.sub);
+  const res = await deleteNurAccount(session.sub);
   if (!res.ok) {
     return NextResponse.json({ error: res.error }, { status: res.status });
   }

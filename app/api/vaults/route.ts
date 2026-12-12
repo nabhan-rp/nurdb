@@ -15,10 +15,13 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
   const projectId = req.nextUrl.searchParams.get('projectId') || undefined;
-  const account = getNurAccountProfile(session.sub);
-  const projects = listProjectsForOwner(session.sub);
-  const vaults = listVaultSummaries(session.sub, projectId);
-  return NextResponse.json({ account, projects, vaults });
+  const account = await getNurAccountProfile(session.sub);
+  const projects = await listProjectsForOwner(session.sub);
+  const vaults = await listVaultSummaries(session.sub, projectId);
+  return NextResponse.json(
+    { account, projects, vaults },
+    { headers: { 'Cache-Control': 'no-store' } }
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -48,7 +51,7 @@ export async function POST(req: NextRequest) {
     : 'blank';
   const mode: VaultMode = body.mode === 'ephemeral' ? 'ephemeral' : 'permanent';
 
-  const result = createVaultRecord(session.sub, {
+  const result = await createVaultRecord(session.sub, {
     appsId: typeof body.appsId === 'string' ? body.appsId : '',
     projectId: typeof body.projectId === 'string' ? body.projectId : '',
     name: typeof body.name === 'string' ? body.name : '',

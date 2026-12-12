@@ -46,8 +46,9 @@ function buildCorsHeaders(origin: string | null): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': origin || '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Requested-With',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Requested-With, X-NurDB-Use-Dialect',
     'Access-Control-Max-Age': '86400',
+    'Cache-Control': 'no-store',
     'X-Robots-Tag': 'noindex, nofollow',
     'X-Content-Type-Options': 'nosniff',
   };
@@ -129,7 +130,7 @@ const worker = {
         );
       }
 
-      const signingSecret = env.NURDB_TOKEN_SIGNING_SECRET;
+      const signingSecret = env.NURDB_TOKEN_SIGNING_SECRET || env.INTERNAL_RPC_SECRET;
       if (!signingSecret) {
         return Response.json(
           { ok: false, error: 'Konfigurasi kunci verifikasi mesin belum tersedia.' },

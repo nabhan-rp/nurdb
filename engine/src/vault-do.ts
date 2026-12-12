@@ -131,6 +131,14 @@ export class NurVaultDO {
       return Response.json({ ok: true, purged: true });
     }
 
+    if (isInternal && url.pathname === '/internal/state' && request.method === 'GET') {
+      const current = await this.loadVault(vaultId);
+      if (!current) {
+        return Response.json({ ok: false, error: 'NOT_INITIALIZED' }, { status: 404 });
+      }
+      return Response.json({ ok: true, vault: current });
+    }
+
     const vault = await this.loadVault(vaultId);
     if (!vault) {
       return Response.json(
