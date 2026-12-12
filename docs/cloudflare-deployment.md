@@ -9,6 +9,8 @@ Repositori ini menggunakan pola monorepo Workers Builds agar UI Next.js tetap be
 | Pengaturan Build | Worker 1: `vznurdb` (`nurdb.vz.gay`) | Worker 2: `vznurdb-engine` (`*.nurdb.tech`) |
 | :--- | :--- | :--- |
 | **Root Directory** | `/` | `/engine` |
+| **Build Command** | `npx opennextjs-cloudflare build` | *(kosong / tidak perlu)* |
+| **Deploy Command** | `npx wrangler deploy` | `npx wrangler deploy` |
 | **Build Watch Paths (Include)** | `*` | `engine/**`, `shared/**` |
 | **Build Watch Paths (Exclude)** | `engine/**` | *(kosong)* |
 | **Konfigurasi Wrangler** | `wrangler.jsonc` | `engine/wrangler.jsonc` |
