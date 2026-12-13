@@ -38,7 +38,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
     );
   }
 
-  const res = await importNurVaultBundle(session.sub, vaultId, rawText);
+  const res = await importNurVaultBundle(session, vaultId, rawText);
   if (!res.ok) {
     return NextResponse.json({ error: res.error }, { status: res.status });
   }

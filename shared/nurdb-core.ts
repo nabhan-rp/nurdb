@@ -11,6 +11,50 @@ export type TokenRole = 'secret' | 'publishable';
 export type ColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BOOLEAN' | 'JSON' | 'TIMESTAMP';
 export type FlowEvent = 'ON_INSERT' | 'ON_UPDATE' | 'ON_DELETE' | 'ON_TTL_EXPIRE';
 
+export type ProjectRole = 'owner' | 'superadmin' | 'admin' | 'users';
+export type AssignableProjectRole = 'superadmin' | 'admin' | 'users';
+
+export type ProjectPermission =
+  | 'project.read'
+  | 'project.delete'
+  | 'iam.read'
+  | 'iam.manage'
+  | 'vault.create'
+  | 'vault.settings'
+  | 'vault.delete'
+  | 'data.read'
+  | 'data.write'
+  | 'schema.manage'
+  | 'tokens.manage'
+  | 'bundle.export'
+  | 'bundle.import';
+
+export interface PermissionDefinition {
+  id: ProjectPermission;
+  group: 'project' | 'vault' | 'data' | 'security';
+  groupLabelId: string;
+  groupLabelEn: string;
+  labelId: string;
+  labelEn: string;
+  descriptionId: string;
+  descriptionEn: string;
+}
+
+export interface ProjectMemberRecord {
+  id: string;
+  projectOwnerSub: string;
+  projectId: string;
+  memberEmail: string;
+  memberSub: string | null;
+  displayName: string;
+  role: AssignableProjectRole;
+  permissions: ProjectPermission[];
+  invitedBySub: string;
+  invitedByEmail: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface NurAccountProfile {
   ownerSub: string;
   status: NurAccountStatus;
@@ -34,6 +78,10 @@ export interface NurProjectSummary extends NurProject {
   appCount: number;
   rowCount: number;
   storageBytes: number;
+  accessRole?: ProjectRole;
+  permissions?: ProjectPermission[];
+  isShared?: boolean;
+  memberCount?: number;
 }
 
 export interface TableColumn {
@@ -135,6 +183,7 @@ export interface VaultSummary {
   appsId: string;
   projectId: string;
   nurdbUuid: string;
+  ownerSub?: string;
   name: string;
   description: string;
   mode: VaultMode;
@@ -151,6 +200,8 @@ export interface VaultSummary {
   branchCount: number;
   activeTokenCount: number;
   metrics: VaultRecord['metrics'];
+  accessRole?: ProjectRole;
+  permissions?: ProjectPermission[];
 }
 
 export interface NurContainerBundle {
@@ -1471,3 +1522,228 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
+
+// ---------------------------------------------------------------------------
+// Project IAM & RBAC Permission Matrix (Superadmin / Admin / Users)
+// ---------------------------------------------------------------------------
+
+export const PROJECT_PERMISSION_CATALOG: readonly PermissionDefinition[] = [
+  {
+    id: 'project.read',
+    group: 'project',
+    groupLabelId: 'Project & Tim',
+    groupLabelEn: 'Project & Team',
+    labelId: 'Lihat Project',
+    labelEn: 'View Project',
+    descriptionId: 'Melihat ringkasan project, daftar database, dan alamat endpoint.',
+    descriptionEn: 'View project overview, database list, and endpoint addresses.',
+  },
+  {
+    id: 'project.delete',
+    group: 'project',
+    groupLabelId: 'Project & Tim',
+    groupLabelEn: 'Project & Team',
+    labelId: 'Hapus Project',
+    labelEn: 'Delete Project',
+    descriptionId: 'Menghapus project beserta seluruh database di dalamnya secara permanen.',
+    descriptionEn: 'Permanently delete the project and all databases inside it.',
+  },
+  {
+    id: 'iam.read',
+    group: 'project',
+    groupLabelId: 'Project & Tim',
+    groupLabelEn: 'Project & Team',
+    labelId: 'Lihat Anggota & IAM',
+    labelEn: 'View IAM Members',
+    descriptionId: 'Melihat daftar anggota tim, peran, dan izin aktif pada project.',
+    descriptionEn: 'View project principals, assigned roles, and active permissions.',
+  },
+  {
+    id: 'iam.manage',
+    group: 'project',
+    groupLabelId: 'Project & Tim',
+    groupLabelEn: 'Project & Team',
+    labelId: 'Kelola Anggota & IAM',
+    labelEn: 'Manage IAM & Roles',
+    descriptionId: 'Menambah anggota baru, mengubah peran/izin, dan mencabut akses tim.',
+    descriptionEn: 'Grant access, edit role permissions, and revoke team membership.',
+  },
+  {
+    id: 'vault.create',
+    group: 'vault',
+    groupLabelId: 'Database & Cabang',
+    groupLabelEn: 'Databases & Branches',
+    labelId: 'Buat Database & Cabang',
+    labelEn: 'Create Databases & Branches',
+    descriptionId: 'Membuat database (Apps) baru serta melakukan fork cabang instan.',
+    descriptionEn: 'Provision new app databases and fork instant copy-on-write branches.',
+  },
+  {
+    id: 'vault.settings',
+    group: 'vault',
+    groupLabelId: 'Database & Cabang',
+    groupLabelEn: 'Databases & Branches',
+    labelId: 'Ubah Pengaturan Database',
+    labelEn: 'Edit Database Settings',
+    descriptionId: 'Mengubah label, deskripsi, dan aturan dialek kustom database.',
+    descriptionEn: 'Modify database labels, descriptions, and custom query dialect rules.',
+  },
+  {
+    id: 'vault.delete',
+    group: 'vault',
+    groupLabelId: 'Database & Cabang',
+    groupLabelEn: 'Databases & Branches',
+    labelId: 'Hapus Database',
+    labelEn: 'Delete Databases',
+    descriptionId: 'Menghapus database atau cabang beserta seluruh datanya secara permanen.',
+    descriptionEn: 'Permanently delete a database or branch and purge its data.',
+  },
+  {
+    id: 'data.read',
+    group: 'data',
+    groupLabelId: 'Data, Skema & Kueri',
+    groupLabelEn: 'Data, Schema & Queries',
+    labelId: 'Baca Data & Kueri SELECT',
+    labelEn: 'Read Data & SELECT Queries',
+    descriptionId: 'Membaca isi tabel (Grids), Synapse, Canvas, dan menjalankan SELECT/SHOW.',
+    descriptionEn: 'Browse tables (Grids), Synapse, Canvas, and execute SELECT/SHOW queries.',
+  },
+  {
+    id: 'data.write',
+    group: 'data',
+    groupLabelId: 'Data, Skema & Kueri',
+    groupLabelEn: 'Data, Schema & Queries',
+    labelId: 'Tulis & Ubah Baris',
+    labelEn: 'Write & Mutate Rows',
+    descriptionId: 'Menambah, mengubah, atau menghapus baris via Grids, Portals, dan SQL DML.',
+    descriptionEn: 'Insert, update, or delete records via Grids, Portals, and SQL DML.',
+  },
+  {
+    id: 'schema.manage',
+    group: 'data',
+    groupLabelId: 'Data, Skema & Kueri',
+    groupLabelEn: 'Data, Schema & Queries',
+    labelId: 'Kelola Tabel, Relasi & Flows',
+    labelEn: 'Manage Tables, Relations & Flows',
+    descriptionId: 'Membuat tabel baru, mengatur relasi Synapse, dan mengelola pemicu Flows.',
+    descriptionEn: 'Create tables, configure Synapse relations, and manage Flow triggers.',
+  },
+  {
+    id: 'tokens.manage',
+    group: 'security',
+    groupLabelId: 'Keamanan & Portabilitas',
+    groupLabelEn: 'Security & Portability',
+    labelId: 'Kelola Kunci API & Kebijakan',
+    labelEn: 'Manage API Keys & Policies',
+    descriptionId: 'Menerbitkan/mencabut token API serta mengubah akses publicRead/publicWrite.',
+    descriptionEn: 'Issue/revoke API keys and toggle table publicRead/publicWrite policies.',
+  },
+  {
+    id: 'bundle.export',
+    group: 'security',
+    groupLabelId: 'Keamanan & Portabilitas',
+    groupLabelEn: 'Security & Portability',
+    labelId: 'Ekspor Kontainer (.nur / SQL / CSV)',
+    labelEn: 'Export Bundles (.nur / SQL / CSV)',
+    descriptionId: 'Mengunduh snapshot portabel .nur, dump SQL, JSON, maupun CSV.',
+    descriptionEn: 'Download portable .nur containers, SQL dumps, JSON snapshots, and CSV.',
+  },
+  {
+    id: 'bundle.import',
+    group: 'security',
+    groupLabelId: 'Keamanan & Portabilitas',
+    groupLabelEn: 'Security & Portability',
+    labelId: 'Impor Kontainer .nur',
+    labelEn: 'Import .nur Containers',
+    descriptionId: 'Memverifikasi dan menimpa isi database menggunakan berkas .nur.',
+    descriptionEn: 'Verify and restore database contents from a .nur container file.',
+  },
+];
+
+export const ALL_PROJECT_PERMISSIONS: readonly ProjectPermission[] = PROJECT_PERMISSION_CATALOG.map(
+  (p) => p.id
+);
+
+const VALID_PERMISSION_SET = new Set<string>(ALL_PROJECT_PERMISSIONS);
+
+export const ROLE_DEFAULT_PERMISSIONS: Record<ProjectRole, readonly ProjectPermission[]> = {
+  owner: ALL_PROJECT_PERMISSIONS,
+  superadmin: ALL_PROJECT_PERMISSIONS,
+  admin: [
+    'project.read',
+    'iam.read',
+    'iam.manage',
+    'vault.create',
+    'vault.settings',
+    'vault.delete',
+    'data.read',
+    'data.write',
+    'schema.manage',
+    'tokens.manage',
+    'bundle.export',
+    'bundle.import',
+  ],
+  users: ['project.read', 'iam.read', 'data.read'],
+};
+
+export function getDefaultPermissionsForRole(role: ProjectRole): ProjectPermission[] {
+  return [...(ROLE_DEFAULT_PERMISSIONS[role] || ROLE_DEFAULT_PERMISSIONS.users)];
+}
+
+export function isAssignableProjectRole(value: unknown): value is AssignableProjectRole {
+  return value === 'superadmin' || value === 'admin' || value === 'users';
+}
+
+export function normalizeProjectPermissions(
+  role: ProjectRole,
+  requested?: readonly string[] | null
+): ProjectPermission[] {
+  if (role === 'owner') {
+    return [...ALL_PROJECT_PERMISSIONS];
+  }
+  const source =
+    Array.isArray(requested) && requested.length > 0
+      ? requested
+      : ROLE_DEFAULT_PERMISSIONS[role] || ROLE_DEFAULT_PERMISSIONS.users;
+  const deduped = new Set<ProjectPermission>(['project.read']);
+  for (const item of source) {
+    if (typeof item === 'string' && VALID_PERMISSION_SET.has(item)) {
+      deduped.add(item as ProjectPermission);
+    }
+  }
+  // Never allow non-superadmin/owner to self-grant project.delete
+  if (role !== 'superadmin') {
+    deduped.delete('project.delete');
+  }
+  return ALL_PROJECT_PERMISSIONS.filter((p) => deduped.has(p));
+}
+
+/**
+ * Enforces strict RBAC hierarchy to prevent privilege escalation:
+ * - Nobody can modify or remove the immutable `owner`.
+ * - `owner` and `superadmin` can manage `superadmin`, `admin`, and `users`.
+ * - `admin` (when granted `iam.manage`) can manage `admin` and `users`, never `superadmin`.
+ * - `users` (even if explicitly given `iam.manage`) can only manage `users`.
+ */
+export function canManageTargetRole(actorRole: ProjectRole, targetRole: ProjectRole): boolean {
+  if (targetRole === 'owner') return false;
+  if (actorRole === 'owner' || actorRole === 'superadmin') return true;
+  if (actorRole === 'admin') return targetRole === 'admin' || targetRole === 'users';
+  return targetRole === 'users';
+}
+
+export function validateMemberEmail(raw: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) {
+    return { valid: false, normalized: '', error: 'Alamat email anggota wajib diisi.' };
+  }
+  if (normalized.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(normalized)) {
+    return { valid: false, normalized, error: 'Format alamat email tidak valid.' };
+  }
+  return { valid: true, normalized };
+}
+

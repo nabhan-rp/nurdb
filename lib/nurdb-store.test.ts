@@ -395,3 +395,732 @@ test('Cloudflare D1 (NURDB_META_DB) Auto-DDL, KV (NURDB_TOKEN_KV) Hold/Tombstone
     setTestCloudflareBindings(null);
   }
 });
+
+test('Option A: Real Native SQLite NurVaultDO (1 DO per vault) + Thin D1 Catalog (zero payload_json in D1) + Legacy Migration', async () => {
+  const { NurVaultDO } = await import('../engine/src/vault-do');
+  const d1Sqlite = new DatabaseSync(':memory:');
+  const wrapD1 = (query: string, bound: unknown[] = []): D1PreparedStatementLike => ({
+    bind(...values: unknown[]) {
+      return wrapD1(query, values);
+    },
+    async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+      const row = d1Sqlite.prepare(query).get(...(bound as never[])) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      if (colName) return (row[colName] as T) ?? null;
+      return row as T;
+    },
+    async all<T = Record<string, unknown>>(): Promise<{ results?: T[] }> {
+      return { results: d1Sqlite.prepare(query).all(...(bound as never[])) as T[] };
+    },
+    async run(): Promise<{ success?: boolean }> {
+      d1Sqlite.prepare(query).run(...(bound as never[]));
+      return { success: true };
+    },
+  });
+  const db: D1DatabaseLike = { prepare: (q) => wrapD1(q) };
+
+  const doInstances = new Map<
+    string,
+    {
+      sqlite: DatabaseSync;
+      kv: Map<string, unknown>;
+      instance: InstanceType<typeof NurVaultDO>;
+    }
+  >();
+
+  const getOrCreateDo = (vaultId: string) => {
+    let entry = doInstances.get(vaultId);
+    if (!entry) {
+      const sqlite = new DatabaseSync(':memory:');
+      const kv = new Map<string, unknown>();
+      const state = {
+        storage: {
+          sql: {
+            exec(query: string, ...bindings: unknown[]) {
+              const stmt = sqlite.prepare(query);
+              const trimmed = query.trim().toUpperCase();
+              if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA')) {
+                const rows = stmt.all(...(bindings as never[])) as Record<string, unknown>[];
+                return {
+                  toArray: () => rows,
+                  one: () => rows[0] ?? {},
+                };
+              }
+              stmt.run(...(bindings as never[]));
+              return { toArray: () => [] };
+            },
+            get databaseSize() {
+              const row = sqlite.prepare('PRAGMA page_count').get() as { page_count?: number } | undefined;
+              const pageSize = sqlite.prepare('PRAGMA page_size').get() as { page_size?: number } | undefined;
+              return (row?.page_count ?? 1) * (pageSize?.page_size ?? 4096);
+            },
+          },
+          transactionSync<T>(closure: () => T): T {
+            sqlite.exec('BEGIN');
+            try {
+              const res = closure();
+              sqlite.exec('COMMIT');
+              return res;
+            } catch (err) {
+              sqlite.exec('ROLLBACK');
+              throw err;
+            }
+          },
+          async get<T>(key: string): Promise<T | undefined> {
+            return kv.get(key) as T | undefined;
+          },
+          async put(key: string, value: unknown): Promise<void> {
+            kv.set(key, value);
+          },
+          async delete(key: string): Promise<boolean> {
+            return kv.delete(key);
+          },
+          async deleteAll(): Promise<void> {
+            kv.clear();
+          },
+          async setAlarm(): Promise<void> {},
+          async deleteAlarm(): Promise<void> {},
+        },
+      };
+      const engineEnv = {
+        NUR_VAULT: vaultDo,
+        NURDB_TOKEN_SIGNING_SECRET: 'native-do-sqlite-test-secret-32chars',
+      };
+      entry = {
+        sqlite,
+        kv,
+        instance: new NurVaultDO(state, engineEnv),
+      };
+      doInstances.set(vaultId, entry);
+    }
+    return entry;
+  };
+
+  const vaultDo: DurableObjectNamespaceLike = {
+    idFromName(name) {
+      return name;
+    },
+    get(id) {
+      const vaultId = String(id);
+      return {
+        async fetch(input, init) {
+          const entry = getOrCreateDo(vaultId);
+          const req = new Request(typeof input === 'string' ? input : input.toString(), init);
+          return entry.instance.fetch(req);
+        },
+      };
+    },
+  };
+
+  setTestCloudflareBindings({
+    db,
+    vaultDo,
+    cfEnv: { NURDB_TOKEN_SIGNING_SECRET: 'native-do-sqlite-test-secret-32chars' },
+  });
+
+  try {
+    const ownerSub = 'vzu_native_do_sqlite_owner';
+    const act = await activateNurAccount(ownerSub);
+    const uuid = act.account.nurdbUuid!;
+
+    const proj = await createProjectRecord(ownerSub, {
+      projectId: 'kucingmeong',
+      name: 'Kucing Meong',
+    });
+    assert.equal(proj.ok, true);
+
+    const created = await createVaultRecord(ownerSub, {
+      appsId: 'garong',
+      projectId: 'kucingmeong',
+      name: 'Garong Primary',
+      mode: 'permanent',
+      template: 'ecommerce',
+    });
+    assert.equal(created.ok, true);
+    if (!created.ok) throw new Error('expected vault created');
+    const vaultId = created.vault.id;
+    assert.equal(vaultId, `garong-kucingmeong-${uuid}`);
+
+    // 1. Verify D1 master `nurdb_vaults` is THIN CATALOG ONLY (`payload_json === ''`!)
+    const d1Row = d1Sqlite
+      .prepare('SELECT payload_json, table_count, row_count, storage_bytes FROM nurdb_vaults WHERE id = ?')
+      .get(vaultId) as { payload_json: string; table_count: number; row_count: number; storage_bytes: number };
+    assert.equal(d1Row.payload_json, '', 'D1 master must NOT store table rows/payload_json when NUR_VAULT DO is bound');
+    assert.equal(d1Row.table_count, 2);
+    assert.ok(d1Row.row_count >= 5);
+    assert.ok(d1Row.storage_bytes > 0);
+
+    // 2. Verify Native DO SQLite normalized tables inside this isolated vault DO
+    const doEntry = doInstances.get(vaultId);
+    assert.ok(doEntry, 'Expected dedicated NurVaultDO instance for this vault');
+    const doTableCount = doEntry.sqlite.prepare('SELECT COUNT(*) as cnt FROM _nur_tables').get() as { cnt: number };
+    const doRowCount = doEntry.sqlite.prepare('SELECT COUNT(*) as cnt FROM _nur_rows').get() as { cnt: number };
+    assert.equal(doTableCount.cnt, 2);
+    assert.equal(doRowCount.cnt, d1Row.row_count);
+
+    // 3. Insert row via Control Plane -> persists in DO SQLite, D1 payload_json stays ''
+    const ins = await mutateVaultTable(ownerSub, vaultId, {
+      type: 'insert_row',
+      tableName: 'products',
+      row: {
+        id: 'prd_native_01',
+        sku: 'NAT-01',
+        title: 'Kopi Native SQLite DO',
+        category: 'Beans',
+        price_idr: 88000,
+        stock: 15,
+        attributes: { isolated: true },
+      },
+    });
+    assert.equal(ins.ok, true);
+
+    const d1AfterInsert = d1Sqlite
+      .prepare('SELECT payload_json, row_count FROM nurdb_vaults WHERE id = ?')
+      .get(vaultId) as { payload_json: string; row_count: number };
+    assert.equal(d1AfterInsert.payload_json, '');
+    assert.equal(d1AfterInsert.row_count, d1Row.row_count + 1);
+
+    const doRowAfterInsert = doEntry.sqlite
+      .prepare('SELECT row_json FROM _nur_rows WHERE table_name = ? AND row_id LIKE ?')
+      .get('products', 'pk:prd_native_01:%') as { row_json: string } | undefined;
+    assert.ok(doRowAfterInsert);
+    assert.equal(JSON.parse(doRowAfterInsert.row_json).title, 'Kopi Native SQLite DO');
+
+    // 4. CoW branch spawns a SECOND completely isolated NurVaultDO SQLite instance
+    const branchRes = await createCowBranch(ownerSub, vaultId, {
+      branchSuffix: 'staging',
+      branchName: 'staging',
+      ttlHours: 12,
+    });
+    assert.equal(branchRes.ok, true);
+    if (!branchRes.ok) throw new Error('expected branch created');
+    const branchId = branchRes.branch.id;
+    assert.notEqual(branchId, vaultId);
+    assert.ok(doInstances.has(branchId), 'CoW branch must have its own isolated NurVaultDO');
+
+    // Mutate branch and verify parent DO is untouched
+    await mutateVaultTable(ownerSub, branchId, {
+      type: 'insert_row',
+      tableName: 'products',
+      row: {
+        id: 'prd_branch_only',
+        sku: 'BR-01',
+        title: 'Khusus Staging',
+        category: 'Test',
+        price_idr: 1000,
+        stock: 1,
+        attributes: {},
+      },
+    });
+    const parentCheck = doEntry.sqlite
+      .prepare('SELECT COUNT(*) as cnt FROM _nur_rows WHERE row_id LIKE ?')
+      .get('pk:prd_branch_only:%') as { cnt: number };
+    assert.equal(parentCheck.cnt, 0, 'Parent DO must stay strictly isolated from branch writes');
+
+    // 5. Seamless Legacy D1 `payload_json` Auto-Migration (pre-upgrade production vault)
+    const legacyVaultId = `legacy-kucingmeong-${uuid}`;
+    const legacySnapshot: VaultRecord = structuredClone(created.vault);
+    legacySnapshot.id = legacyVaultId;
+    legacySnapshot.appsId = 'legacy';
+    legacySnapshot.name = 'Legacy Pre-Upgrade Vault';
+    legacySnapshot.tables[0].rows.push({
+      id: 'prd_legacy_survive',
+      sku: 'LEG-99',
+      title: 'Baris Lama Dari D1',
+      category: 'Migrated',
+      price_idr: 42000,
+      stock: 5,
+      attributes: { legacy: true },
+    });
+    d1Sqlite
+      .prepare(
+        `INSERT INTO nurdb_vaults
+          (id, apps_id, project_id, nurdb_uuid, owner_sub, name, mode, branch_name, payload_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        legacyVaultId,
+        'legacy',
+        'kucingmeong',
+        uuid,
+        ownerSub,
+        'Legacy Pre-Upgrade Vault',
+        'permanent',
+        'main',
+        JSON.stringify(legacySnapshot),
+        legacySnapshot.createdAt,
+        legacySnapshot.updatedAt
+      );
+
+    // Reading legacy vault auto-migrates it into its own Native DO SQLite & clears D1 payload_json
+    const migrated = await getOwnedVault(ownerSub, legacyVaultId);
+    assert.ok(migrated);
+    assert.ok(migrated.tables[0].rows.some((r) => r.id === 'prd_legacy_survive'));
+    assert.ok(doInstances.has(legacyVaultId));
+    const legacyD1After = d1Sqlite
+      .prepare('SELECT payload_json, row_count FROM nurdb_vaults WHERE id = ?')
+      .get(legacyVaultId) as { payload_json: string; row_count: number };
+    assert.equal(legacyD1After.payload_json, '', 'Legacy D1 payload_json must be cleared after DO SQLite hydration');
+    assert.equal(legacyD1After.row_count, migrated.tables.reduce((acc, t) => acc + t.rows.length, 0));
+
+    // 6. Legacy KV `vault_state` inside NurVaultDO auto-migrates to `_nur_*` SQLite tables
+    const legacyKvVaultId = `kvold-kucingmeong-${uuid}`;
+    const kvDoEntry = getOrCreateDo(legacyKvVaultId);
+    const kvSnapshot: VaultRecord = structuredClone(created.vault);
+    kvSnapshot.id = legacyKvVaultId;
+    kvSnapshot.appsId = 'kvold';
+    kvDoEntry.kv.set('vault_state', kvSnapshot);
+
+    const kvReadRes = await kvDoEntry.instance.fetch(
+      new Request('https://nurvault.internal/internal/state', {
+        headers: { 'x-nurdb-internal': '1' },
+      })
+    );
+    assert.equal(kvReadRes.status, 200);
+    const kvJson = (await kvReadRes.json()) as { ok: boolean; storageEngine?: string; vault?: VaultRecord };
+    assert.equal(kvJson.ok, true);
+    assert.equal(kvJson.storageEngine, 'do_sqlite');
+    assert.equal(kvDoEntry.kv.has('vault_state'), false, 'Legacy KV key must be removed after SQLite migration');
+    const migratedRows = kvDoEntry.sqlite.prepare('SELECT COUNT(*) as cnt FROM _nur_rows').get() as { cnt: number };
+    assert.ok(migratedRows.cnt >= 5);
+  } finally {
+    setTestCloudflareBindings(null);
+  }
+});
+
+test('Project IAM & RBAC: owner, superadmin, admin, users, granular permission selector, and anti-privilege-escalation', async () => {
+  const {
+    listProjectMembers,
+    upsertProjectMember,
+    updateProjectMemberById,
+    removeProjectMemberById,
+  } = await import('./nurdb-store');
+
+  const db = createRealSqliteD1Adapter();
+  setTestCloudflareBindings({
+    db,
+    cfEnv: { NURDB_TOKEN_SIGNING_SECRET: 'rbac-test-signing-secret-32chars-min' },
+  });
+
+  try {
+    const owner = { sub: 'vzu_owner_1', email: 'owner@vz.gay', name: 'Pemilik Utama' };
+    const superAdmin = { sub: 'vzu_sa_2', email: 'superadmin@vz.gay', name: 'Lead Superadmin' };
+    const admin = { sub: 'vzu_adm_3', email: 'admin@vz.gay', name: 'Ops Admin' };
+    const memberUser = { sub: 'vzu_usr_4', email: 'analyst@vz.gay', name: 'Analis Data' };
+
+    // Only owner activates NurDB — collaborators do NOT need personal activation to collaborate!
+    const act = await activateNurAccount(owner.sub);
+    assert.equal(act.ok, true);
+    const proj = await createProjectRecord(owner, {
+      projectId: 'tokonusantara',
+      name: 'Toko Nusantara',
+    });
+    assert.equal(proj.ok, true);
+
+    const v1 = await createVaultRecord(owner, {
+      appsId: 'utama',
+      projectId: 'tokonusantara',
+      name: 'DB Utama',
+      mode: 'permanent',
+      template: 'ecommerce',
+    });
+    assert.equal(v1.ok, true);
+    if (!v1.ok) throw new Error('expected v1');
+    const vaultId = v1.vault.id;
+
+    // 1. Owner invites superadmin, admin, and read-only users collaborator
+    const addSa = await upsertProjectMember(owner, 'tokonusantara', {
+      email: superAdmin.email,
+      displayName: superAdmin.name,
+      role: 'superadmin',
+    });
+    assert.equal(addSa.ok, true);
+
+    const addAdm = await upsertProjectMember(owner, 'tokonusantara', {
+      email: admin.email,
+      displayName: admin.name,
+      role: 'admin',
+      // Attempt to sneak `project.delete` into admin role -> MUST be stripped by normalizeProjectPermissions
+      permissions: ['project.view', 'vault.create', 'data.read', 'data.write', 'iam.manage', 'project.delete'],
+    });
+    assert.equal(addAdm.ok, true);
+    if (!addAdm.ok) throw new Error('expected admin added');
+    assert.equal(
+      addAdm.member.permissions.includes('project.delete'),
+      false,
+      'Non-superadmin role must never retain project.delete permission'
+    );
+
+    const addUsr = await upsertProjectMember(owner, 'tokonusantara', {
+      email: memberUser.email,
+      displayName: memberUser.name,
+      role: 'users',
+      // Default users permissions: project.view, data.read, query.select
+    });
+    assert.equal(addUsr.ok, true);
+    if (!addUsr.ok) throw new Error('expected user added');
+
+    // 2. Unactivated collaborator sees shared project & vaults immediately via email binding
+    const userProjects = await listProjectsForOwner(memberUser);
+    assert.equal(userProjects.length, 1);
+    assert.equal(userProjects[0].projectId, 'tokonusantara');
+    assert.equal(userProjects[0].isShared, true);
+    assert.equal(userProjects[0].accessRole, 'users');
+
+    const userVaults = await listVaultSummaries(memberUser, 'tokonusantara');
+    assert.equal(userVaults.length, 1);
+    assert.equal(userVaults[0].id, vaultId);
+
+    // 3. `users` (read-only) can run SELECT, but is BLOCKED (403) from writes, DDL, vault creation, tokens, IAM
+    const selOk = await runConsoleQuery(memberUser, vaultId, 'SELECT id, title FROM products');
+    assert.equal(selOk.ok, true);
+
+    const insBlocked = await mutateVaultTable(memberUser, vaultId, {
+      type: 'insert_row',
+      tableName: 'products',
+      row: { id: 'p_x', sku: 'X', title: 'Blocked', category: 'X', price_idr: 100, stock: 1, attributes: {} },
+    });
+    assert.equal(insBlocked.ok, false);
+    if (!insBlocked.ok) assert.equal(insBlocked.status, 403);
+
+    const createVaultBlocked = await createVaultRecord(memberUser, {
+      appsId: 'rogue',
+      projectId: 'tokonusantara',
+      projectOwnerSub: owner.sub,
+      name: 'Rogue DB',
+      mode: 'permanent',
+      template: 'blank',
+    });
+    assert.equal(createVaultBlocked.ok, false);
+    if (!createVaultBlocked.ok) assert.equal(createVaultBlocked.status, 403);
+
+    const tokenBlocked = await mintVaultApiToken(memberUser, vaultId, { label: 'Bad Key', role: 'secret' });
+    assert.equal(tokenBlocked.ok, false);
+    if (!tokenBlocked.ok) assert.equal(tokenBlocked.status, 403);
+
+    const iamBlocked = await upsertProjectMember(memberUser, 'tokonusantara', {
+      email: 'someone@vz.gay',
+      role: 'users',
+    });
+    assert.equal(iamBlocked.ok, false);
+    if (!iamBlocked.ok) assert.equal(iamBlocked.status, 403);
+
+    // 4. Granular Permission Selector: Grant `data.write` ONLY to `memberUser` -> unlocks INSERT, still blocks DDL
+    const grantWrite = await updateProjectMemberById(admin, 'tokonusantara', addUsr.member.id, {
+      permissions: ['project.view', 'data.read', 'data.write', 'query.select'],
+      projectOwnerSub: owner.sub,
+    });
+    assert.equal(grantWrite.ok, true);
+
+    const insNowAllowed = await mutateVaultTable(memberUser, vaultId, {
+      type: 'insert_row',
+      tableName: 'products',
+      row: {
+        id: 'p_collab_ok',
+        sku: 'COL-01',
+        title: 'Ditulis Kolaborator',
+        category: 'Tim',
+        price_idr: 25000,
+        stock: 4,
+        attributes: {},
+      },
+    });
+    assert.equal(insNowAllowed.ok, true);
+
+    const ddlStillBlocked = await mutateVaultTable(memberUser, vaultId, {
+      type: 'create_table',
+      tableName: 'forbidden_table',
+      columns: [{ name: 'id', type: 'TEXT', primaryKey: true }],
+    });
+    assert.equal(ddlStillBlocked.ok, false);
+    if (!ddlStillBlocked.ok) assert.equal(ddlStillBlocked.status, 403);
+
+    // 5. Anti-Privilege-Escalation: `admin` CANNOT invite or edit `superadmin`
+    const escalateNew = await upsertProjectMember(admin, 'tokonusantara', {
+      email: 'hacker@vz.gay',
+      role: 'superadmin',
+      projectOwnerSub: owner.sub,
+    });
+    assert.equal(escalateNew.ok, false);
+    if (!escalateNew.ok) assert.equal(escalateNew.status, 403);
+
+    if (!addSa.ok) throw new Error('expected sa');
+    const editSaByAdmin = await updateProjectMemberById(admin, 'tokonusantara', addSa.member.id, {
+      role: 'users',
+      projectOwnerSub: owner.sub,
+    });
+    assert.equal(editSaByAdmin.ok, false);
+    if (!editSaByAdmin.ok) assert.equal(editSaByAdmin.status, 403);
+
+    // 6. `admin` CAN create a new database in the shared project under the owner's `nurdb_uuid`
+    const sharedVaultByAdmin = await createVaultRecord(admin, {
+      appsId: 'kasir',
+      projectId: 'tokonusantara',
+      projectOwnerSub: owner.sub,
+      name: 'DB Kasir Cabang',
+      mode: 'permanent',
+      template: 'blank',
+    });
+    assert.equal(sharedVaultByAdmin.ok, true);
+    if (!sharedVaultByAdmin.ok) throw new Error('expected admin vault ok');
+    assert.equal(sharedVaultByAdmin.vault.nurdbUuid, act.account.nurdbUuid);
+    assert.equal(sharedVaultByAdmin.vault.ownerSub, owner.sub);
+
+    // 7. `superadmin` CAN manage `admin` & list members, then revoke `memberUser`
+    const membersList = await listProjectMembers(superAdmin, 'tokonusantara', owner.sub);
+    assert.equal(membersList.ok, true);
+    if (membersList.ok) {
+      assert.equal(membersList.members.length, 3);
+    }
+
+    const revoked = await removeProjectMemberById(superAdmin, 'tokonusantara', addUsr.member.id, owner.sub);
+    assert.equal(revoked.ok, true);
+
+    // Revoked user immediately loses visibility & access (404 avoids vault enumeration)
+    assert.equal((await listProjectsForOwner(memberUser)).length, 0);
+    const postRevokeRead = await runConsoleQuery(memberUser, vaultId, 'SELECT id FROM products');
+    assert.equal(postRevokeRead.ok, false);
+    if (!postRevokeRead.ok) assert.equal(postRevokeRead.status, 404);
+  } finally {
+    setTestCloudflareBindings(null);
+  }
+});
+
+test('NurVaultDO Cost & Security Guards: WebSocket Hibernation auto-response, connection cap (429), ghost rejection (404), payload cap (1009), and zero-rewrite SELECT metrics', async () => {
+  const { NurVaultDO } = await import('../engine/src/vault-do');
+  const sqlite = new DatabaseSync(':memory:');
+  const executedWriteSql: string[] = [];
+  const acceptedSockets: Array<{
+    tags?: string[];
+    sent: string[];
+    closed?: { code?: number; reason?: string };
+    send(msg: string): void;
+    close(code?: number, reason?: string): void;
+  }> = [];
+  let autoResponsePair: { req: string; res: string } | null = null;
+
+  class MockPair {
+    req: string;
+    res: string;
+    constructor(req: string, res: string) {
+      this.req = req;
+      this.res = res;
+    }
+  }
+  class MockWebSocketPair {
+    0: Record<string, unknown>;
+    1: Record<string, unknown>;
+    constructor() {
+      const makeSock = () => ({
+        sent: [] as string[],
+        closed: undefined as { code?: number; reason?: string } | undefined,
+        send(msg: string) {
+          this.sent.push(msg);
+        },
+        close(code?: number, reason?: string) {
+          this.closed = { code, reason };
+        },
+      });
+      this[0] = makeSock();
+      this[1] = makeSock();
+    }
+  }
+
+  const g = globalThis as unknown as {
+    WebSocketRequestResponsePair?: typeof MockPair;
+    WebSocketPair?: typeof MockWebSocketPair;
+  };
+  const prevPair = g.WebSocketRequestResponsePair;
+  const prevWsPair = g.WebSocketPair;
+  g.WebSocketRequestResponsePair = MockPair;
+  g.WebSocketPair = MockWebSocketPair;
+
+  try {
+    const state = {
+      storage: {
+        sql: {
+          exec(query: string, ...bindings: unknown[]) {
+            const trimmed = query.trim().toUpperCase();
+            if (!trimmed.startsWith('SELECT') && !trimmed.startsWith('PRAGMA') && !trimmed.startsWith('CREATE')) {
+              executedWriteSql.push(trimmed);
+            }
+            const stmt = sqlite.prepare(query);
+            if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA')) {
+              const rows = stmt.all(...(bindings as never[])) as Record<string, unknown>[];
+              return { toArray: () => rows, one: () => rows[0] ?? {} };
+            }
+            stmt.run(...(bindings as never[]));
+            return { toArray: () => [] };
+          },
+          databaseSize: 4096,
+        },
+        transactionSync<T>(closure: () => T): T {
+          sqlite.exec('BEGIN');
+          try {
+            const res = closure();
+            sqlite.exec('COMMIT');
+            return res;
+          } catch (err) {
+            sqlite.exec('ROLLBACK');
+            throw err;
+          }
+        },
+        async get<T>(): Promise<T | undefined> {
+          return undefined;
+        },
+        async put(): Promise<void> {},
+        async delete(): Promise<boolean> {
+          return true;
+        },
+        async deleteAll(): Promise<void> {},
+        async setAlarm(): Promise<void> {},
+        async deleteAlarm(): Promise<void> {},
+      },
+      setWebSocketAutoResponse(pair: unknown) {
+        autoResponsePair = pair as { req: string; res: string };
+      },
+      acceptWebSocket(ws: WebSocket, tags?: string[]) {
+        const s = ws as unknown as (typeof acceptedSockets)[number];
+        s.tags = tags;
+        acceptedSockets.push(s);
+      },
+      getWebSockets() {
+        return acceptedSockets.filter((s) => !s.closed) as unknown as WebSocket[];
+      },
+    };
+
+    const doInstance = new NurVaultDO(state, {
+      NUR_VAULT: {
+        idFromName: (n) => n,
+        get: () => ({ fetch: async () => new Response('ok') }),
+      },
+      NURDB_MAX_WS_CONNECTIONS: '2',
+    });
+
+    // 1. Constructor registers zero-billing ping->pong auto-response for WebSocket Hibernation
+    assert.ok(autoResponsePair, 'NurVaultDO must register WebSocketRequestResponsePair auto-response');
+    assert.equal((autoResponsePair as { req: string; res: string }).req, 'ping');
+    assert.equal((autoResponsePair as { req: string; res: string }).res, 'pong');
+
+    // 2. WebSocket upgrade against uninitialized/ghost vault is rejected BEFORE accepting socket (404)
+    const ghostWsRes = await doInstance.fetch(
+      new Request('https://ghost-proj-abcd1234.nurdb.tech/ws', {
+        headers: { Upgrade: 'websocket', 'X-NurDB-Vault-Id': 'ghost-proj-abcd1234' },
+      })
+    );
+    assert.equal(ghostWsRes.status, 404);
+    assert.equal(acceptedSockets.length, 0);
+
+    // Hydrate a real vault via /internal/init
+    const sampleVault: VaultRecord = {
+      id: 'app-proj-abcd1234',
+      appsId: 'app',
+      projectId: 'proj',
+      nurdbUuid: 'abcd1234',
+      name: 'Cost Guard Vault',
+      description: '',
+      ownerSub: 'vzu_cost_guard',
+      mode: 'permanent',
+      status: 'active',
+      regionLabel: 'Asia Tenggara',
+      parentVaultId: null,
+      branchName: 'main',
+      cowForkMs: null,
+      expiresAt: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      metrics: { rowsRead: 0, rowsWritten: 0, queriesRun: 0, storageBytes: 0 },
+      tokens: [],
+      dialectEnabled: false,
+      dialectRules: [],
+      relations: [],
+      flows: [],
+      tables: [
+        {
+          name: 'items',
+          description: '',
+          columns: [
+            { name: 'id', type: 'TEXT', primaryKey: true },
+            { name: 'title', type: 'TEXT' },
+          ],
+          rows: [
+            { id: 'i1', title: 'Satu' },
+            { id: 'i2', title: 'Dua' },
+          ],
+          policy: { publicRead: true, publicWrite: false, maxRowsPerQuery: 100 },
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    const initRes = await doInstance.fetch(
+      new Request('https://nurvault.internal/internal/init', {
+        method: 'POST',
+        headers: { 'X-NurDB-Internal': '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify(sampleVault),
+      })
+    );
+    assert.equal(initRes.status, 200);
+
+    // 3. SELECT query MUST update ONLY `_nur_meta` (ZERO DELETE/INSERT on `_nur_rows`!)
+    executedWriteSql.length = 0;
+    const selectRes = await doInstance.fetch(
+      new Request('https://app-proj-abcd1234.nurdb.tech/v1/query', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-NurDB-Vault-Id': 'app-proj-abcd1234',
+          'X-NurDB-Token-Role': 'secret',
+        },
+        body: JSON.stringify({ sql: 'SELECT id, title FROM items' }),
+      })
+    );
+    assert.equal(selectRes.status, 200);
+    assert.equal(executedWriteSql.length, 1, 'SELECT should perform exactly 1 lightweight _nur_meta write');
+    assert.ok(executedWriteSql[0].includes('_NUR_META'));
+    assert.equal(
+      executedWriteSql.some((s) => s.includes('_NUR_ROWS') || s.includes('DELETE FROM')),
+      false,
+      'SELECT must NEVER rewrite _nur_rows'
+    );
+
+    // 4. WebSocket connection limit (`NURDB_MAX_WS_CONNECTIONS = 2`) blocks 3rd socket with 429
+    // Note: Standard Node Response constructor rejects status 101 (unlike workerd), so we simulate
+    // 2 already-accepted sockets in the hibernated pool and verify the 3rd upgrade hits 429 cleanly.
+    const sock1 = new MockWebSocketPair()[1] as unknown as WebSocket;
+    const sock2 = new MockWebSocketPair()[1] as unknown as WebSocket;
+    state.acceptWebSocket(sock1, ['publishable']);
+    state.acceptWebSocket(sock2, ['publishable']);
+
+    const cappedWsRes = await doInstance.fetch(
+      new Request('https://app-proj-abcd1234.nurdb.tech/ws', {
+        headers: { Upgrade: 'websocket', 'X-NurDB-Vault-Id': 'app-proj-abcd1234' },
+      })
+    );
+    assert.equal(cappedWsRes.status, 429);
+    const capBody = (await cappedWsRes.json()) as { code?: string };
+    assert.equal(capBody.code, 'WS_LIMIT_EXCEEDED');
+
+    // 5. webSocketMessage closes oversized (>4KB) abusive payload with 1009, replies pong on ping
+    doInstance.webSocketMessage(sock1, 'ping');
+    assert.deepEqual(acceptedSockets[0].sent, ['pong']);
+    doInstance.webSocketMessage(sock1, 'x'.repeat(5000));
+    assert.equal(acceptedSockets[0].closed?.code, 1009);
+
+    // 6. Purging vault closes all remaining open hibernated WebSockets (1001)
+    const purgeRes = await doInstance.fetch(
+      new Request('https://nurvault.internal/internal/purge', {
+        method: 'DELETE',
+        headers: { 'X-NurDB-Internal': '1', 'X-NurDB-Vault-Id': 'app-proj-abcd1234' },
+      })
+    );
+    assert.equal(purgeRes.status, 200);
+    assert.equal(acceptedSockets[1].closed?.code, 1001);
+  } finally {
+    g.WebSocketRequestResponsePair = prevPair;
+    g.WebSocketPair = prevWsPair;
+  }
+});
+
+

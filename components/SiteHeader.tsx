@@ -15,9 +15,9 @@ export function SiteHeader() {
 
   const navItems = [
     { href: '/#fitur', label: t.nav.features, active: false },
-    { href: '/#studio', label: t.nav.studio, active: false },
-    { href: '/docs', label: t.nav.docs, active: pathname === '/docs' },
-    { href: '/console', label: t.nav.console, active: pathname?.startsWith('/console') },
+    { href: '/docs', label: t.nav.docs, active: Boolean(pathname?.startsWith('/docs')) },
+    { href: '/changelog', label: t.nav.changelog, active: Boolean(pathname?.startsWith('/changelog')) },
+    { href: '/console', label: t.nav.console, active: Boolean(pathname?.startsWith('/console')) },
     { href: 'https://vz.gay', label: t.nav.ecosystem, external: true, active: false },
   ];
 

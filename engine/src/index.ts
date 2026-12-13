@@ -180,6 +180,11 @@ const worker = {
       })
     );
 
+    // Preserve 101 Switching Protocols WebSocket upgrade response directly
+    if (doRes.status === 101) {
+      return doRes;
+    }
+
     const outHeaders = new Headers(doRes.headers);
     Object.entries(cors).forEach(([k, v]) => outHeaders.set(k, v));
     return new Response(doRes.body, {

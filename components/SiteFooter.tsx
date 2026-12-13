@@ -83,6 +83,18 @@ export function SiteFooter() {
           <Link href="/docs" className="hover:text-slate-950 dark:hover:text-white">
             {t.nav.docs}
           </Link>
+          <Link href="/docs/quickstart" className="hover:text-slate-950 dark:hover:text-white">
+            {t.footer.quickstartLink}
+          </Link>
+          <Link href="/docs/rest-api" className="hover:text-slate-950 dark:hover:text-white">
+            {t.footer.restApiLink}
+          </Link>
+          <Link href="/changelog" className="font-medium text-slate-800 hover:text-[#2563EB] dark:text-slate-200 dark:hover:text-[#60A5FA]">
+            {t.footer.changelogLink}
+          </Link>
+          <a href="/changelog/rss.xml" className="hover:text-slate-950 dark:hover:text-white">
+            {t.footer.rssLink}
+          </a>
           <a
             href="https://vz.gay/legal/terms"
             rel="noopener noreferrer"

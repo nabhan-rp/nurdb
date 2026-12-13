@@ -21,7 +21,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: 'Payload JSON tidak valid.' }, { status: 400 });
   }
 
-  const res = await createCowBranch(session.sub, vaultId, {
+  const res = await createCowBranch(session, vaultId, {
     branchSuffix: typeof body.branchSuffix === 'string' ? body.branchSuffix : '',
     branchName: typeof body.branchName === 'string' ? body.branchName : '',
     ttlHours: body.ttlHours ? Number(body.ttlHours) : null,

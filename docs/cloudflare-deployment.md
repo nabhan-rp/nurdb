@@ -38,24 +38,32 @@ Agar SSL gratis Universal SSL Cloudflare mencakup seluruh subdomain vault `<vaul
 2. Pada zona DNS `nurdb.tech`, tambahkan record `AAAA` dengan nama `*` mengarah ke `100::` dengan status **Proxied**.
 3. Gunakan `routes` di `engine/wrangler.toml` (`*.nurdb.tech/*` pada zona `nurdb.tech`) agar zona `vz.gay` tetap bersih hanya untuk dashboard `nurdb.vz.gay/*`.
 
-## 3. Secrets Produksi (Wajib Sama antara Kedua Worker)
+## 3. Secrets Produksi (Standar Ekosistem VZ)
+
+> **Penting:** Anda **tidak perlu** memasukkan Cloudflare API Token ke runtime secrets Worker. Provisioning Durable Object per database/app berjalan otomatis via native binding `NUR_VAULT` (`env.NUR_VAULT.idFromName(...)`). Lihat detail lengkapnya di [`/docs/migration-and-architecture.md`](./migration-and-architecture.md).
 
 ```bash
 # Pada Worker vznurdb (root)
-npx wrangler secret put NURDB_SESSION_SECRET
+npx wrangler secret put SESSION_SECRET
+npx wrangler secret put INTERNAL_RPC_SECRET
 npx wrangler secret put NURDB_TOKEN_SIGNING_SECRET
-npx wrangler secret put NURDB_INTERNAL_RPC_SECRET
-npx wrangler secret put VZACCOUNTS_CLIENT_SECRET
 
-# Pada Worker vznurdb-engine (/engine)
+# Pada Worker vznurdb-engine (/engine) — nilai INTERNAL_RPC_SECRET & NURDB_TOKEN_SIGNING_SECRET WAJIB sama
+npx wrangler secret put INTERNAL_RPC_SECRET -c engine/wrangler.toml
 npx wrangler secret put NURDB_TOKEN_SIGNING_SECRET -c engine/wrangler.toml
-npx wrangler secret put NURDB_INTERNAL_RPC_SECRET -c engine/wrangler.toml
 ```
 
-## 4. Integrasi OIDC `accounts.vz.gay`
+*(Opsional)* Untuk mengatur batas koneksi WebSocket realtime per Vault DO (default `64`, maks. `500`), tambahkan variabel biasa `NURDB_MAX_WS_CONNECTIONS` di Worker `vznurdb-engine`.
 
-Daftarkan client `vznurdb` di database `vzaccounts-db` dengan:
-- `client_id`: `vznurdb`
-- `redirect_uris`: `["https://nurdb.vz.gay/api/auth/callback"]`
-- `allowed_scopes`: `["openid", "profile", "email"]`
-- `client_type`: `public` (PKCE S256) atau `confidential` (jika mengisi `VZACCOUNTS_CLIENT_SECRET`).
+## 4. Integrasi OIDC `accounts.vz.gay` & Service Bindings
+
+- Komunikasi `vznurdb` <-> `vzaccounts` menggunakan Cloudflare **Service Binding `VZACCOUNTS`** (bebas Cloudflare Error 1042 dan tidak memerlukan secret bersama tambahan).
+- Daftarkan client `vznurdb` di `vzaccounts-db` dengan:
+  - `client_id`: `vznurdb`
+  - `redirect_uris`: `["https://nurdb.vz.gay/api/auth/callback"]`
+  - `allowed_scopes`: `["openid", "profile", "email"]`
+  - `client_type`: `public` (PKCE S256).
+
+## 5. Panduan Migrasi & Arsitektur DO v2.1.0
+
+Untuk urutan deploy kedua Worker, Zero-CLI Auto-Migration D1 & DO SQLite, serta checklist verifikasi pasca-deploy, lihat [`/docs/migration-and-architecture.md`](./migration-and-architecture.md).

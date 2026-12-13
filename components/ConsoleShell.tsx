@@ -204,13 +204,13 @@ export function ConsoleShell({
         </nav>
 
         {/* Project Switcher */}
-        {account && account.status !== 'not_activated' && (
+        {((account && account.status !== 'not_activated') || projects.length > 0) && (
           <div className="border-t border-slate-200 px-3 py-3 dark:border-[#232732]">
             <div className="flex items-center justify-between px-2 pb-2">
               <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase dark:text-[#6B7280]">
                 {lang === 'id' ? 'Project' : 'Projects'}
               </span>
-              {onOpenNewProject && account.status === 'active' && (
+              {onOpenNewProject && account && account.status === 'active' && (
                 <button
                   type="button"
                   onClick={() => {
@@ -234,10 +234,11 @@ export function ConsoleShell({
               <div className="space-y-0.5">
                 {projects.map((p) => {
                   const isActive = activeProjectId === p.projectId;
+                  const roleSuffix = p.isShared ? ` · ${p.accessRole}` : '';
                   if (onSelectProject) {
                     return (
                       <button
-                        key={p.projectId}
+                        key={`${p.ownerSub}:${p.projectId}`}
                         type="button"
                         onClick={() => {
                           onSelectProject(p.projectId);
@@ -251,7 +252,10 @@ export function ConsoleShell({
                       >
                         <span className="flex min-w-0 items-center gap-2">
                           <FolderKanban className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                          <span className="truncate font-mono">{p.projectId}</span>
+                          <span className="truncate font-mono">
+                            {p.projectId}
+                            {roleSuffix}
+                          </span>
                         </span>
                         <span className="shrink-0 font-mono text-[10px] tabular-nums opacity-70">
                           {p.appCount}
@@ -261,7 +265,7 @@ export function ConsoleShell({
                   }
                   return (
                     <Link
-                      key={p.projectId}
+                      key={`${p.ownerSub}:${p.projectId}`}
                       href={`/console?project=${encodeURIComponent(p.projectId)}`}
                       onClick={() => setDrawerOpen(false)}
                       className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
@@ -272,7 +276,10 @@ export function ConsoleShell({
                     >
                       <span className="flex min-w-0 items-center gap-2">
                         <FolderKanban className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                        <span className="truncate font-mono">{p.projectId}</span>
+                        <span className="truncate font-mono">
+                          {p.projectId}
+                          {roleSuffix}
+                        </span>
                       </span>
                       <span className="shrink-0 font-mono text-[10px] tabular-nums opacity-70">
                         {p.appCount}

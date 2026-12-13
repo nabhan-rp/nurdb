@@ -23,7 +23,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
   }
 
   const role: TokenRole = body.role === 'secret' ? 'secret' : 'publishable';
-  const res = await mintVaultApiToken(session.sub, vaultId, {
+  const res = await mintVaultApiToken(session, vaultId, {
     label: typeof body.label === 'string' ? body.label : '',
     role,
     expiresInDays: body.expiresInDays ? Number(body.expiresInDays) : null,
@@ -32,7 +32,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
   if (!res.ok) {
     return NextResponse.json({ error: res.error }, { status: res.status });
   }
-  const vault = await getOwnedVault(session.sub, vaultId);
+  const vault = await getOwnedVault(session, vaultId);
   return NextResponse.json(
     {
       token: res.token,
@@ -66,10 +66,10 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: 'ID token wajib disertakan.' }, { status: 400 });
   }
 
-  const ok = await revokeVaultApiToken(session.sub, vaultId, tokenId);
+  const ok = await revokeVaultApiToken(session, vaultId, tokenId);
   if (!ok) {
-    return NextResponse.json({ error: 'Token tidak ditemukan.' }, { status: 404 });
+    return NextResponse.json({ error: 'Token tidak ditemukan atau izin ditolak.' }, { status: 403 });
   }
-  const vault = await getOwnedVault(session.sub, vaultId);
+  const vault = await getOwnedVault(session, vaultId);
   return NextResponse.json({ revoked: true, vault });
 }

@@ -24,15 +24,15 @@ export async function POST(req: NextRequest, context: RouteContext) {
   const sql = typeof body.sql === 'string' ? body.sql : '';
   const useDialect = typeof body.useDialect === 'boolean' ? body.useDialect : undefined;
 
-  const outcome = await runConsoleQuery(session.sub, vaultId, sql, useDialect);
+  const outcome = await runConsoleQuery(session, vaultId, sql, useDialect);
   if (!outcome.ok) {
     return NextResponse.json(
-      { error: outcome.error, code: outcome.code },
+      { error: outcome.error, code: 'code' in outcome ? outcome.code : undefined },
       { status: outcome.status }
     );
   }
 
-  const vault = await getOwnedVault(session.sub, vaultId);
+  const vault = await getOwnedVault(session, vaultId);
   return NextResponse.json({
     result: outcome.result,
     metrics: outcome.metrics,

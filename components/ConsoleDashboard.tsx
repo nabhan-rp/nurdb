@@ -20,9 +20,11 @@ import {
   Power,
   Search,
   Settings2,
+  Shield,
   ShieldCheck,
   Terminal,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import { COPY } from '@/lib/i18n';
@@ -35,13 +37,23 @@ import {
   validateProjectId,
   type NurAccountProfile,
   type NurProjectSummary,
+  type ProjectRole,
   type VaultMode,
   type VaultSummary,
 } from '@/shared/nurdb-core';
 import { useApp } from './AppProviders';
 import { ConsoleShell } from './ConsoleShell';
+import { ProjectIamPanel } from './ProjectIamPanel';
 
 type FilterTab = 'all' | 'permanent' | 'branch' | 'ephemeral';
+type ProjectWorkspaceTab = 'apps' | 'iam';
+
+const ROLE_LABELS: Record<ProjectRole, { id: string; en: string }> = {
+  owner: { id: 'Pemilik', en: 'Owner' },
+  superadmin: { id: 'Superadmin', en: 'Superadmin' },
+  admin: { id: 'Admin', en: 'Admin' },
+  users: { id: 'Users', en: 'Users' },
+};
 
 export function ConsoleDashboard() {
   const { lang, user, sessionLoading, demoWorkspaceEnabled, signInWorkspace } = useApp();
@@ -52,6 +64,7 @@ export function ConsoleDashboard() {
   const [projects, setProjects] = useState<NurProjectSummary[]>([]);
   const [vaults, setVaults] = useState<VaultSummary[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [projectTab, setProjectTab] = useState<ProjectWorkspaceTab>('apps');
 
   const [loadingConsole, setLoadingConsole] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -241,11 +254,12 @@ export function ConsoleDashboard() {
   const projectIdValidation = useMemo(() => validateProjectId(newProjectId), [newProjectId]);
 
   const appCompositeValidation = useMemo(() => {
-    if (!activeProject || !account?.nurdbUuid) return null;
+    const targetUuid = activeProject?.nurdbUuid || account?.nurdbUuid;
+    if (!activeProject || !targetUuid) return null;
     return composeVaultCompositeId({
       appsId: newAppsId,
       projectId: activeProject.projectId,
-      nurdbUuid: account.nurdbUuid,
+      nurdbUuid: targetUuid,
     });
   }, [newAppsId, activeProject, account]);
 
@@ -469,6 +483,7 @@ export function ConsoleDashboard() {
         body: JSON.stringify({
           appsId: appCompositeValidation.appsId,
           projectId: activeProject.projectId,
+          projectOwnerSub: activeProject.ownerSub,
           name: newAppName.trim() || appCompositeValidation.appsId,
           description: newAppDesc.trim(),
           mode: newAppMode,
@@ -592,8 +607,8 @@ export function ConsoleDashboard() {
     );
   }
 
-  // STATE A: Explicit 1-Click Activation Gate (not auto-activated on VZ Account signup)
-  if (!account || account.status === 'not_activated' || !account.nurdbUuid) {
+  // STATE A: Explicit 1-Click Activation Gate (bypassed if user already collaborates on shared projects)
+  if ((!account || account.status === 'not_activated' || !account.nurdbUuid) && projects.length === 0) {
     return (
       <ConsoleShell account={account}>
         <div className="mx-auto mt-6 max-w-2xl rounded-2xl border border-slate-200 bg-white p-8 shadow-xs dark:border-[#232732] dark:bg-[#13161C]">
@@ -712,23 +727,42 @@ export function ConsoleDashboard() {
     );
   }
 
-  const isSuspended = account.status === 'suspended';
+  const isSuspended = account?.status === 'suspended';
+  const hasOwnService = Boolean(account && account.status !== 'not_activated' && account.nurdbUuid);
+  const activeProjectUuid = activeProject?.nurdbUuid || account?.nurdbUuid || '';
+  const activeRole: ProjectRole = activeProject?.accessRole || 'owner';
+  const canCreateVault =
+    Boolean(activeProject) &&
+    !(isSuspended && !activeProject?.isShared) &&
+    (activeRole === 'owner' || Boolean(activeProject?.permissions?.includes('vault.create')));
+  const teamPrincipalCount = activeProject?.memberCount ?? 1;
 
   return (
     <ConsoleShell
       account={account}
       projects={projects}
       activeProjectId={activeProjectId}
-      onSelectProject={(pid) => setActiveProjectId(pid)}
+      onSelectProject={(pid) => {
+        setActiveProjectId(pid);
+        setProjectTab('apps');
+      }}
       onOpenNewProject={() => {
+        if (!hasOwnService) {
+          void handleActivateService('activate');
+          return;
+        }
         setCreateProjectError(null);
         setProjectModalOpen(true);
       }}
-      onOpenServiceSettings={() => {
-        setServiceError(null);
-        setDeleteConfirmUuid('');
-        setServiceModalOpen(true);
-      }}
+      onOpenServiceSettings={
+        hasOwnService
+          ? () => {
+              setServiceError(null);
+              setDeleteConfirmUuid('');
+              setServiceModalOpen(true);
+            }
+          : undefined
+      }
       vaults={vaults}
     >
       {/* Feedback Banners */}
@@ -759,8 +793,8 @@ export function ConsoleDashboard() {
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-amber-800 dark:text-amber-300/90">
                 {lang === 'id'
-                  ? `Seluruh endpoint database di bawah identitas ${account.nurdbUuid} sedang dijeda (HTTP 423) sehingga tidak dapat diakses sementara. Isi data, tabel, dan proyek Anda tetap tersimpan aman dan tidak dihapus.`
-                  : `All database endpoints under ${account.nurdbUuid} are paused (HTTP 423). Your stored tables, rows, and projects remain completely safe and intact.`}
+                  ? `Seluruh endpoint database di bawah identitas ${account?.nurdbUuid || ''} sedang dijeda (HTTP 423) sehingga tidak dapat diakses sementara. Isi data, tabel, dan proyek Anda tetap tersimpan aman dan tidak dihapus.`
+                  : `All database endpoints under ${account?.nurdbUuid || ''} are paused (HTTP 423). Your stored tables, rows, and projects remain completely safe and intact.`}
               </p>
             </div>
           </div>
@@ -799,7 +833,7 @@ export function ConsoleDashboard() {
                 <Check className="h-3.5 w-3.5" />
                 <span>
                   {lang === 'id' ? 'NurDB Aktif · nurdb_uuid:' : 'NurDB Active · nurdb_uuid:'}{' '}
-                  <strong>{account.nurdbUuid}</strong>
+                  <strong>{account?.nurdbUuid}</strong>
                 </span>
               </div>
               <h1 className="mt-2 font-display text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
@@ -832,7 +866,7 @@ export function ConsoleDashboard() {
               </div>
               <div className="font-mono text-sm font-semibold text-slate-900 dark:text-white">
                 https://prod-kedaikopi-
-                <span className="text-[#2563EB] dark:text-[#60A5FA]">{account.nurdbUuid}</span>
+                <span className="text-[#2563EB] dark:text-[#60A5FA]">{account?.nurdbUuid}</span>
                 .nurdb.tech
               </div>
             </div>
@@ -861,47 +895,141 @@ export function ConsoleDashboard() {
                 <FolderKanban className="h-3.5 w-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
                 <span>project_id: {activeProject?.projectId}</span>
                 <span>·</span>
-                <span>nurdb_uuid: {account.nurdbUuid}</span>
+                <span>nurdb_uuid: {activeProjectUuid}</span>
+                <span>·</span>
+                <span className="inline-flex items-center gap-1 font-sans font-semibold text-slate-700 dark:text-slate-200">
+                  <Shield className="h-3 w-3 text-[#2563EB] dark:text-[#60A5FA]" />
+                  {lang === 'id'
+                    ? `Peran: ${ROLE_LABELS[activeRole].id}`
+                    : `Role: ${ROLE_LABELS[activeRole].en}`}
+                  {activeProject?.isShared
+                    ? lang === 'id'
+                      ? ' (Tim)'
+                      : ' (Shared)'
+                    : ''}
+                </span>
               </div>
               <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
                 {activeProject?.name || activeProjectId}
               </h1>
               <p className="mt-1 font-mono text-xs text-slate-500 dark:text-[#9CA3AF]">
-                https://&lt;apps_id&gt;-{activeProject?.projectId}-{account.nurdbUuid}.nurdb.tech
+                https://&lt;apps_id&gt;-{activeProject?.projectId}-{activeProjectUuid}.nurdb.tech
               </p>
             </div>
 
             <div className="flex shrink-0 flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={isSuspended}
-                onClick={() => {
-                  setCreateProjectError(null);
-                  setProjectModalOpen(true);
-                }}
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-[#2A303E] dark:bg-[#171B24] dark:text-slate-100 dark:hover:bg-[#1F2430]"
-              >
-                <FolderKanban className="h-3.5 w-3.5" />
-                <span>{lang === 'id' ? 'Project Baru' : 'New Project'}</span>
-              </button>
+              {hasOwnService ? (
+                <button
+                  type="button"
+                  disabled={isSuspended}
+                  onClick={() => {
+                    setCreateProjectError(null);
+                    setProjectModalOpen(true);
+                  }}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-[#2A303E] dark:bg-[#171B24] dark:text-slate-100 dark:hover:bg-[#1F2430]"
+                >
+                  <FolderKanban className="h-3.5 w-3.5" />
+                  <span>{lang === 'id' ? 'Project Baru' : 'New Project'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={activating}
+                  onClick={() => void handleActivateService('activate')}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-[#2A303E] dark:bg-[#171B24] dark:text-slate-100 dark:hover:bg-[#1F2430]"
+                >
+                  <Power className="h-3.5 w-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
+                  <span>
+                    {activating
+                      ? lang === 'id'
+                        ? 'Mengaktifkan...'
+                        : 'Activating...'
+                      : lang === 'id'
+                      ? 'Aktifkan Ruang Pribadi'
+                      : 'Activate Own Workspace'}
+                  </span>
+                </button>
+              )}
 
-              <button
-                type="button"
-                disabled={isSuspended}
-                onClick={() => {
-                  setCreateAppError(null);
-                  setAppModalOpen(true);
-                }}
-                className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#2563EB] px-4 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-50"
-              >
-                <Plus className="h-4 w-4" />
-                <span>{lang === 'id' ? 'Buat Database (Apps)' : 'New Database (App)'}</span>
-              </button>
+              {projectTab === 'apps' && canCreateVault && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreateAppError(null);
+                    setAppModalOpen(true);
+                  }}
+                  className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#2563EB] px-4 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-50"
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>{lang === 'id' ? 'Buat Database (Apps)' : 'New Database (App)'}</span>
+                </button>
+              )}
             </div>
           </div>
 
-          {/* KPI Strip for Active Project */}
-          <div className="mt-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
+          {/* Project Workspace Sub-Navigation Tabs (Databases vs IAM & Team RBAC) */}
+          <div
+            role="tablist"
+            aria-label={lang === 'id' ? 'Menu Ruang Kerja Project' : 'Project Workspace Tabs'}
+            className="mt-5 flex items-center gap-6 border-b border-slate-200 dark:border-[#232732]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={projectTab === 'apps'}
+              onClick={() => setProjectTab('apps')}
+              className={`relative inline-flex items-center gap-2 pb-3 text-sm font-semibold transition-colors ${
+                projectTab === 'apps'
+                  ? 'text-[#2563EB] dark:text-[#60A5FA]'
+                  : 'text-slate-600 hover:text-slate-950 dark:text-[#9CA3AF] dark:hover:text-white'
+              }`}
+            >
+              <Database className="h-4 w-4" />
+              <span>{lang === 'id' ? 'Database (Apps)' : 'Databases (Apps)'}</span>
+              <span className="font-mono text-xs tabular-nums text-slate-400 dark:text-[#6B7280]">
+                {projectVaults.length}
+              </span>
+              {projectTab === 'apps' && (
+                <span className="absolute right-0 bottom-0 left-0 h-0.5 rounded-full bg-[#2563EB] dark:bg-[#60A5FA]" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={projectTab === 'iam'}
+              onClick={() => setProjectTab('iam')}
+              className={`relative inline-flex items-center gap-2 pb-3 text-sm font-semibold transition-colors ${
+                projectTab === 'iam'
+                  ? 'text-[#2563EB] dark:text-[#60A5FA]'
+                  : 'text-slate-600 hover:text-slate-950 dark:text-[#9CA3AF] dark:hover:text-white'
+              }`}
+            >
+              <Users className="h-4 w-4" />
+              <span>{lang === 'id' ? 'IAM & Akses Tim' : 'IAM & Team Access'}</span>
+              <span className="font-mono text-xs tabular-nums text-slate-400 dark:text-[#6B7280]">
+                {teamPrincipalCount}
+              </span>
+              {projectTab === 'iam' && (
+                <span className="absolute right-0 bottom-0 left-0 h-0.5 rounded-full bg-[#2563EB] dark:bg-[#60A5FA]" />
+              )}
+            </button>
+          </div>
+
+          {projectTab === 'iam' && activeProject ? (
+            <div className="mt-6">
+              <ProjectIamPanel
+                project={activeProject}
+                currentUserEmail={user.email}
+                currentUserName={user.name}
+                lang={lang}
+                onMembersChanged={() => void loadWorkspace(activeProject.projectId)}
+              />
+            </div>
+          ) : (
+            <>
+              {/* KPI Strip for Active Project */}
+              <div className="mt-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
             {[
               {
                 label: lang === 'id' ? 'Database (Apps)' : 'Databases (Apps)',
@@ -1003,18 +1131,19 @@ export function ConsoleDashboard() {
                     ? 'Buat database baru dengan memberi label apps_id untuk langsung mendapatkan endpoint <apps_id>-<project_id>-<nurdb_uuid>.nurdb.tech.'
                     : 'Create a database by choosing an apps_id label to receive an instant <apps_id>-<project_id>-<nurdb_uuid>.nurdb.tech endpoint.'}
                 </p>
-                <button
-                  type="button"
-                  disabled={isSuspended}
-                  onClick={() => {
-                    setCreateAppError(null);
-                    setAppModalOpen(true);
-                  }}
-                  className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>{lang === 'id' ? 'Buat Database (Apps)' : 'Create Database (App)'}</span>
-                </button>
+                {canCreateVault && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreateAppError(null);
+                      setAppModalOpen(true);
+                    }}
+                    className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>{lang === 'id' ? 'Buat Database (Apps)' : 'Create Database (App)'}</span>
+                  </button>
+                )}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -1123,6 +1252,8 @@ export function ConsoleDashboard() {
               </div>
             )}
           </div>
+            </>
+          )}
         </>
       )}
 
@@ -1169,7 +1300,7 @@ export function ConsoleDashboard() {
                 <div className="mt-1.5 font-mono text-[11px] text-slate-500 dark:text-[#9CA3AF]">
                   {projectIdValidation.valid ? (
                     <span className="text-[#2563EB] dark:text-[#60A5FA]">
-                      https://&lt;apps_id&gt;-{projectIdValidation.normalized}-{account.nurdbUuid}
+                      https://&lt;apps_id&gt;-{projectIdValidation.normalized}-{account?.nurdbUuid || ''}
                       .nurdb.tech
                     </span>
                   ) : (
@@ -1269,7 +1400,7 @@ export function ConsoleDashboard() {
                   {lang === 'id' ? 'Buat Database (Apps) Baru' : 'Create New Database (App)'}
                 </h2>
                 <div className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-[#9CA3AF]">
-                  Project: {activeProject.projectId} · UUID: {account.nurdbUuid}
+                  Project: {activeProject.projectId} · UUID: {activeProjectUuid}
                 </div>
               </div>
               <button
@@ -1320,7 +1451,7 @@ export function ConsoleDashboard() {
                   </div>
                 ) : (
                   <div className="mt-1.5 font-mono text-[11px] text-slate-500 dark:text-[#9CA3AF]">
-                    https://&lt;apps_id&gt;-{activeProject.projectId}-{account.nurdbUuid}
+                    https://&lt;apps_id&gt;-{activeProject.projectId}-{activeProjectUuid}
                     .nurdb.tech
                   </div>
                 )}
@@ -1467,7 +1598,7 @@ export function ConsoleDashboard() {
       )}
 
       {/* MODAL 3: Kelola Layanan NurDB (Non-Destructive Hold/Resume + Delete NurDB Account with Tombstone) */}
-      {serviceModalOpen && (
+      {serviceModalOpen && account?.nurdbUuid && (
         <div
           role="dialog"
           aria-modal="true"

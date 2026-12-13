@@ -21,6 +21,12 @@ export const metadata: Metadata = {
     description:
       'Basis data multi-model (Dokumen JSON + Relasional) berkecepatan tinggi dalam kontainer portabel (.nur).',
   },
+  alternates: {
+    types: {
+      'application/rss+xml': '/changelog/rss.xml',
+      'application/feed+json': '/changelog.json',
+    },
+  },
 };
 
 export default function RootLayout({

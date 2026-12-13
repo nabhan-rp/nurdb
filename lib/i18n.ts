@@ -7,7 +7,8 @@ export const COPY = {
     nav: {
       features: 'Fitur',
       studio: 'Studio',
-      docs: 'Dokumentasi API',
+      docs: 'Dokumentasi',
+      changelog: 'Changelog',
       console: 'Konsol',
       ecosystem: 'vz.gay',
       myAccount: 'MyAccount',
@@ -136,6 +137,10 @@ export const COPY = {
     footer: {
       rights: 'vz.gay & jajanserver.com di bawah naungan PT Galeri Langkah Bahagia Yuwana (galbay).',
       umbrellaNote: 'NurDB · Layanan basis data multi-model ekosistem vz.gay · nurdb.vz.gay',
+      quickstartLink: 'Quickstart',
+      restApiLink: 'REST API',
+      changelogLink: 'Changelog',
+      rssLink: 'RSS Feed',
       termsLink: 'Syarat & Ketentuan',
       privacyLink: 'Kebijakan Privasi',
       abuseLink: 'Lapor Abuse / DMCA',
@@ -150,7 +155,8 @@ export const COPY = {
     nav: {
       features: 'Features',
       studio: 'Studio',
-      docs: 'API Docs',
+      docs: 'Docs',
+      changelog: 'Changelog',
       console: 'Console',
       ecosystem: 'vz.gay',
       myAccount: 'MyAccount',
@@ -279,6 +285,10 @@ export const COPY = {
     footer: {
       rights: 'vz.gay & jajanserver.com operated by PT Galeri Langkah Bahagia Yuwana (galbay).',
       umbrellaNote: 'NurDB · Multi-model database service in the vz.gay ecosystem · nurdb.vz.gay',
+      quickstartLink: 'Quickstart',
+      restApiLink: 'REST API',
+      changelogLink: 'Changelog',
+      rssLink: 'RSS Feed',
       termsLink: 'Terms of Service',
       privacyLink: 'Privacy Policy',
       abuseLink: 'Report Abuse / DMCA',

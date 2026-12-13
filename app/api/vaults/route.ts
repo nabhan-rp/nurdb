@@ -16,8 +16,8 @@ export async function GET(req: NextRequest) {
   }
   const projectId = req.nextUrl.searchParams.get('projectId') || undefined;
   const account = await getNurAccountProfile(session.sub);
-  const projects = await listProjectsForOwner(session.sub);
-  const vaults = await listVaultSummaries(session.sub, projectId);
+  const projects = await listProjectsForOwner(session);
+  const vaults = await listVaultSummaries(session, projectId);
   return NextResponse.json(
     { account, projects, vaults },
     { headers: { 'Cache-Control': 'no-store' } }
@@ -51,9 +51,10 @@ export async function POST(req: NextRequest) {
     : 'blank';
   const mode: VaultMode = body.mode === 'ephemeral' ? 'ephemeral' : 'permanent';
 
-  const result = await createVaultRecord(session.sub, {
+  const result = await createVaultRecord(session, {
     appsId: typeof body.appsId === 'string' ? body.appsId : '',
     projectId: typeof body.projectId === 'string' ? body.projectId : '',
+    projectOwnerSub: typeof body.projectOwnerSub === 'string' ? body.projectOwnerSub : undefined,
     name: typeof body.name === 'string' ? body.name : '',
     description: typeof body.description === 'string' ? body.description : '',
     mode,

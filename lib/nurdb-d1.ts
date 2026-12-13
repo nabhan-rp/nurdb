@@ -3,13 +3,13 @@
  * and Durable Object (`NUR_VAULT`) runtime binding resolvers and Zero-CLI Auto-DDL
  * schema bootstrap for NurDB Control Plane.
  *
- * Security & Reliability:
- * - All SQL statements use strict parameterized bindings (`?`).
- * - Idempotent single-statement `CREATE TABLE IF NOT EXISTS` Auto-DDL runs once per D1 binding
- *   instance so fresh D1 databases work immediately without manual CLI migrations.
- * - Synchronizes `hold:<uuid>`, `tombstone:<uuid>`, and `revoked:<jti>` to `NURDB_TOKEN_KV`,
- *   reconciles live mutations bidirectionally with `NurVaultDO` (`NUR_VAULT`), and archives
- *   & cleans `.nur` snapshots in `NURDB_SNAPSHOTS_R2`.
+ * Thin D1 Catalog + Isolated Per-Vault Native SQLite DO Architecture:
+ * - D1 Master (`vznurdb-db`) stores ONLY auth/account lookup (`owner_sub`, `nurdb_uuid`,
+ *   tombstones), Project IAM & RBAC memberships (`nurdb_project_members`), revoked tokens,
+ *   and thin metadata catalog rows (`nurdb_projects`, `nurdb_vaults` with zero user row payloads).
+ * - Each App/Vault's actual tables, rows, Synapse relations, and Flows live 100% isolated inside
+ *   its own `NurVaultDO` instance backed by native DO SQLite (`ctx.storage.sql`, up to 10 GB/vault).
+ * - Existing production D1 tables auto-migrate safely on first request via idempotent column checks.
  */
 
 import { resolveCloudflareEnv } from '@/lib/vz-accounts';
@@ -60,7 +60,7 @@ let warnedMissingProdD1 = false;
 
 /**
  * Allows unit tests to inject mock D1/KV/R2/DO bindings cleanly to verify real SQL
- * persistence and cross-isolate durability without touching production resources.
+ * persistence, native DO SQLite isolation, and RBAC without touching production resources.
  */
 export function setTestCloudflareBindings(bindings: NurdbCloudflareBindings | null): void {
   testBindingsOverride = bindings;
@@ -123,16 +123,47 @@ const AUTO_DDL_STATEMENTS: readonly string[] = [
     updated_at TEXT NOT NULL,
     PRIMARY KEY (owner_sub, project_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS nurdb_project_members (
+    id TEXT PRIMARY KEY,
+    project_owner_sub TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    member_email TEXT NOT NULL,
+    member_sub TEXT,
+    display_name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'users',
+    permissions_json TEXT NOT NULL DEFAULT '[]',
+    invited_by_sub TEXT NOT NULL,
+    invited_by_email TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (project_owner_sub, project_id, member_email)
+  )`,
   `CREATE TABLE IF NOT EXISTS nurdb_vaults (
     id TEXT PRIMARY KEY,
     owner_sub TEXT NOT NULL,
     project_id TEXT NOT NULL,
     apps_id TEXT NOT NULL,
     nurdb_uuid TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'permanent',
     status TEXT NOT NULL DEFAULT 'active',
+    region_label TEXT NOT NULL DEFAULT 'Asia Tenggara',
+    parent_vault_id TEXT,
+    branch_name TEXT NOT NULL DEFAULT 'main',
+    cow_fork_ms REAL,
     expires_at TEXT,
+    created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
-    payload_json TEXT NOT NULL
+    table_count INTEGER NOT NULL DEFAULT 0,
+    row_count INTEGER NOT NULL DEFAULT 0,
+    storage_bytes INTEGER NOT NULL DEFAULT 0,
+    queries_run INTEGER NOT NULL DEFAULT 0,
+    rows_read INTEGER NOT NULL DEFAULT 0,
+    rows_written INTEGER NOT NULL DEFAULT 0,
+    tokens_json TEXT NOT NULL DEFAULT '[]',
+    dialect_enabled INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL DEFAULT ''
   )`,
   `CREATE TABLE IF NOT EXISTS nurdb_revoked_tokens (
     token_id TEXT PRIMARY KEY,
@@ -141,13 +172,74 @@ const AUTO_DDL_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_nurdb_projects_owner ON nurdb_projects(owner_sub)`,
   `CREATE INDEX IF NOT EXISTS idx_nurdb_vaults_owner_proj ON nurdb_vaults(owner_sub, project_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_nurdb_members_project ON nurdb_project_members(project_owner_sub, project_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_nurdb_members_email ON nurdb_project_members(member_email)`,
+  `CREATE INDEX IF NOT EXISTS idx_nurdb_members_sub ON nurdb_project_members(member_sub)`,
+];
+
+const VAULT_THIN_COLUMN_MIGRATIONS: ReadonlyArray<{ name: string; alterSql: string }> = [
+  { name: 'name', alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN name TEXT NOT NULL DEFAULT ''` },
+  {
+    name: 'description',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN description TEXT NOT NULL DEFAULT ''`,
+  },
+  {
+    name: 'mode',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN mode TEXT NOT NULL DEFAULT 'permanent'`,
+  },
+  {
+    name: 'region_label',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN region_label TEXT NOT NULL DEFAULT 'Asia Tenggara'`,
+  },
+  { name: 'parent_vault_id', alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN parent_vault_id TEXT` },
+  {
+    name: 'branch_name',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN branch_name TEXT NOT NULL DEFAULT 'main'`,
+  },
+  { name: 'cow_fork_ms', alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN cow_fork_ms REAL` },
+  {
+    name: 'created_at',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`,
+  },
+  {
+    name: 'table_count',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN table_count INTEGER NOT NULL DEFAULT 0`,
+  },
+  {
+    name: 'row_count',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN row_count INTEGER NOT NULL DEFAULT 0`,
+  },
+  {
+    name: 'storage_bytes',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN storage_bytes INTEGER NOT NULL DEFAULT 0`,
+  },
+  {
+    name: 'queries_run',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN queries_run INTEGER NOT NULL DEFAULT 0`,
+  },
+  {
+    name: 'rows_read',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN rows_read INTEGER NOT NULL DEFAULT 0`,
+  },
+  {
+    name: 'rows_written',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN rows_written INTEGER NOT NULL DEFAULT 0`,
+  },
+  {
+    name: 'tokens_json',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN tokens_json TEXT NOT NULL DEFAULT '[]'`,
+  },
+  {
+    name: 'dialect_enabled',
+    alterSql: `ALTER TABLE nurdb_vaults ADD COLUMN dialect_enabled INTEGER NOT NULL DEFAULT 0`,
+  },
 ];
 
 const initializedDbs = new WeakMap<object, Promise<void>>();
 
 /**
- * Ensures all NurDB Control Plane metadata tables exist in D1 `NURDB_META_DB`.
- * Executes single-statement DDL once per D1 binding instance (Zero-CLI Auto-DDL).
+ * Ensures all NurDB Control Plane metadata tables & thin catalog columns exist in D1 `NURDB_META_DB`.
+ * Executes single-statement DDL and idempotent column upgrades once per D1 binding instance (Zero-CLI).
  */
 export async function ensureNurdbD1Schema(db: D1DatabaseLike): Promise<void> {
   const key = db as unknown as object;
@@ -156,6 +248,16 @@ export async function ensureNurdbD1Schema(db: D1DatabaseLike): Promise<void> {
     pending = (async () => {
       for (const sql of AUTO_DDL_STATEMENTS) {
         await db.prepare(sql).run();
+      }
+      // Safely add thin catalog columns to pre-existing production D1 `nurdb_vaults` tables
+      const pragma = await db
+        .prepare(`PRAGMA table_info(nurdb_vaults)`)
+        .all<{ name: string }>();
+      const existingCols = new Set((pragma.results ?? []).map((r) => String(r.name)));
+      for (const col of VAULT_THIN_COLUMN_MIGRATIONS) {
+        if (!existingCols.has(col.name)) {
+          await db.prepare(col.alterSql).run();
+        }
       }
     })().catch((err) => {
       initializedDbs.delete(key);
@@ -167,13 +269,16 @@ export async function ensureNurdbD1Schema(db: D1DatabaseLike): Promise<void> {
 }
 
 /**
- * Reads live state from `NurVaultDO` so external mutations executed on `*.nurdb.tech`
- * are reconciled into Control Plane Studio instead of being overwritten by stale D1 state.
+ * Reads live state directly from an isolated `NurVaultDO` instance (`ctx.storage.sql`).
  */
 export async function readVaultFromDurableObject(
   vaultDo: DurableObjectNamespaceLike | null,
   vaultId: string
-): Promise<{ status: 'ok'; vault: VaultRecord } | { status: 'not_found' } | { status: 'unavailable' }> {
+): Promise<
+  | { status: 'ok'; vault: VaultRecord; databaseSize?: number; storageEngine?: string }
+  | { status: 'not_found' }
+  | { status: 'unavailable' }
+> {
   if (!vaultDo) return { status: 'unavailable' };
   try {
     const id = vaultDo.idFromName(vaultId);
@@ -188,9 +293,19 @@ export async function readVaultFromDurableObject(
     });
     if (res.status === 404) return { status: 'not_found' };
     if (!res.ok) return { status: 'unavailable' };
-    const data = (await res.json()) as { ok?: boolean; vault?: VaultRecord };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      vault?: VaultRecord;
+      databaseSize?: number;
+      storageEngine?: string;
+    };
     if (data?.ok && data.vault && data.vault.id === vaultId) {
-      return { status: 'ok', vault: data.vault };
+      return {
+        status: 'ok',
+        vault: data.vault,
+        databaseSize: typeof data.databaseSize === 'number' ? data.databaseSize : undefined,
+        storageEngine: data.storageEngine,
+      };
     }
     return { status: 'unavailable' };
   } catch {
@@ -199,18 +314,18 @@ export async function readVaultFromDurableObject(
 }
 
 /**
- * Best-effort sync of a vault's authoritative state to its isolated `NurVaultDO`
- * Durable Object in `vznurdb-engine` so `*.nurdb.tech` responds immediately.
+ * Persists a vault's authoritative state to its isolated `NurVaultDO` Durable Object
+ * backed by native SQLite (`ctx.storage.sql`).
  */
 export async function syncVaultToDurableObject(
   vaultDo: DurableObjectNamespaceLike | null,
   vault: VaultRecord
-): Promise<void> {
-  if (!vaultDo) return;
+): Promise<{ ok: boolean; storageBytes?: number; databaseSize?: number }> {
+  if (!vaultDo) return { ok: false };
   try {
     const id = vaultDo.idFromName(vault.id);
     const stub = vaultDo.get(id);
-    await stub.fetch('https://nurdb-do.internal/internal/init', {
+    const res = await stub.fetch('https://nurdb-do.internal/internal/init', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -220,13 +335,25 @@ export async function syncVaultToDurableObject(
       },
       body: JSON.stringify(vault),
     });
+    if (!res.ok) return { ok: false };
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      storageBytes?: number;
+      databaseSize?: number;
+    };
+    return {
+      ok: Boolean(data.ok),
+      storageBytes: typeof data.storageBytes === 'number' ? data.storageBytes : undefined,
+      databaseSize: typeof data.databaseSize === 'number' ? data.databaseSize : undefined,
+    };
   } catch (err) {
     console.error(`[vznurdb-do] sync failed for ${vault.id}:`, String(err));
+    return { ok: false };
   }
 }
 
 /**
- * Best-effort purge of a deleted vault's isolated `NurVaultDO` Durable Object storage.
+ * Purges a deleted vault's isolated `NurVaultDO` native SQLite storage & Alarm.
  */
 export async function purgeVaultFromDurableObject(
   vaultDo: DurableObjectNamespaceLike | null,

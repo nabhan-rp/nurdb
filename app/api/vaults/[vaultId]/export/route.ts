@@ -11,7 +11,7 @@ export async function GET(req: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
   const { vaultId } = await context.params;
-  const vault = await getOwnedVault(session.sub, vaultId);
+  const vault = await getOwnedVault(session, vaultId);
   if (!vault) {
     return NextResponse.json({ error: 'Vault tidak ditemukan.' }, { status: 404 });
   }
@@ -21,9 +21,9 @@ export async function GET(req: NextRequest, context: RouteContext) {
   const tableParam = url.searchParams.get('table') || '';
 
   if (format === 'nur') {
-    const bundle = await exportNurVaultBundle(session.sub, vaultId);
+    const bundle = await exportNurVaultBundle(session, vaultId);
     if (!bundle) {
-      return NextResponse.json({ error: 'Gagal membuat kontainer .nur.' }, { status: 500 });
+      return NextResponse.json({ error: 'Izin ekspor .nur diperlukan atau gagal membuat kontainer.' }, { status: 403 });
     }
     return new NextResponse(JSON.stringify(bundle, null, 2), {
       status: 200,

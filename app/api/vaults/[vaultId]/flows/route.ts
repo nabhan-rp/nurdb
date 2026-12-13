@@ -24,12 +24,12 @@ export async function POST(req: NextRequest, context: RouteContext) {
 
   const type = body.type;
   if (type === 'toggle' && typeof body.flowId === 'string') {
-    const res = await mutateVaultFlow(session.sub, vaultId, { type: 'toggle', flowId: body.flowId });
+    const res = await mutateVaultFlow(session, vaultId, { type: 'toggle', flowId: body.flowId });
     if (!res.ok) return NextResponse.json({ error: res.error }, { status: res.status });
     return NextResponse.json({ vault: res.vault });
   }
   if (type === 'test' && typeof body.flowId === 'string') {
-    const res = await mutateVaultFlow(session.sub, vaultId, { type: 'test', flowId: body.flowId });
+    const res = await mutateVaultFlow(session, vaultId, { type: 'test', flowId: body.flowId });
     if (!res.ok) return NextResponse.json({ error: res.error }, { status: res.status });
     return NextResponse.json({ vault: res.vault });
   }
@@ -39,7 +39,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
     ? (body.event as FlowEvent)
     : 'ON_INSERT';
 
-  const res = await mutateVaultFlow(session.sub, vaultId, {
+  const res = await mutateVaultFlow(session, vaultId, {
     type: 'create',
     name: typeof body.name === 'string' ? body.name : '',
     tableName: typeof body.tableName === 'string' ? body.tableName : '',
@@ -65,7 +65,7 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
   if (!flowId) {
     return NextResponse.json({ error: 'ID pemicu wajib disertakan.' }, { status: 400 });
   }
-  const res = await mutateVaultFlow(session.sub, vaultId, { type: 'delete', flowId });
+  const res = await mutateVaultFlow(session, vaultId, { type: 'delete', flowId });
   if (!res.ok) return NextResponse.json({ error: res.error }, { status: res.status });
   return NextResponse.json({ vault: res.vault });
 }

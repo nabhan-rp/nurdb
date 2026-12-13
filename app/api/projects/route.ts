@@ -13,7 +13,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Sesi login diperlukan.' }, { status: 401 });
   }
   const account = await getNurAccountProfile(session.sub);
-  const projects = await listProjectsForOwner(session.sub);
+  const projects = await listProjectsForOwner(session);
   return NextResponse.json({ account, projects }, { headers: { 'Cache-Control': 'no-store' } });
 }
 
@@ -55,11 +55,13 @@ export async function DELETE(req: NextRequest) {
   }
 
   const urlProjectId = req.nextUrl.searchParams.get('projectId') || '';
+  let projectOwnerSub = req.nextUrl.searchParams.get('ownerSub') || undefined;
   let projectId = urlProjectId;
   if (!projectId) {
     try {
       const body = (await req.json()) as Record<string, unknown>;
       if (typeof body.projectId === 'string') projectId = body.projectId;
+      if (typeof body.projectOwnerSub === 'string') projectOwnerSub = body.projectOwnerSub;
     } catch {
       // ignore
     }
@@ -68,7 +70,7 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ error: 'Parameter projectId wajib diisi.' }, { status: 400 });
   }
 
-  const res = await deleteProjectRecord(session.sub, projectId);
+  const res = await deleteProjectRecord(session, projectId, projectOwnerSub);
   if (!res.ok) {
     return NextResponse.json({ error: res.error }, { status: res.status });
   }

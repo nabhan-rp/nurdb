@@ -1,41 +1,50 @@
 /**
  * NurDB Control Plane + Data Plane Store Adapter.
- * - Production Cloudflare Workers: Persists all accounts, UUID tombstones, projects,
- *   vaults, and revoked tokens in Cloudflare D1 (`NURDB_META_DB`) with Zero-CLI Auto-DDL,
- *   synchronizes holds/tombstones/revocations to Cloudflare KV (`NURDB_TOKEN_KV`), and
- *   hydrates/purges isolated `NurVaultDO` Durable Objects (`NUR_VAULT`).
- * - Local Dev / Test fallback: Uses in-memory `globalThis.__nurdbStoreV2` cleanly when
- *   Cloudflare D1 is not bound.
- * - Enforces explicit per-VZ-account service activation (`not_activated` -> `active`),
- *   non-destructive Hold/Suspend (`active` -> `suspended`, preserving all DB data),
- *   and NurDB-only Account Deletion with permanent UUID tombstones (never reclaimed).
- * - Organizes databases in strict 3-tier hierarchy:
- *   Account (`nurdb_uuid`) -> Project (`project_id`) -> Apps/Database (`apps_id`)
- *   with composite subdomain ID `<apps_id>-<project_id>-<nurdb_uuid>`.
+ *
+ * Production Architecture (Option A — 1 Isolated Native SQLite DO per App/Vault + Thin D1 Catalog):
+ * - Cloudflare D1 (`NURDB_META_DB` / `vznurdb-db`) stores ONLY lightweight metadata:
+ *   accounts (`owner_sub`, `nurdb_uuid`, status), permanent UUID tombstones, Project IAM & RBAC
+ *   memberships (`nurdb_project_members`), project catalog, thin vault catalog counters, and
+ *   revoked token IDs — ZERO user table rows or `payload_json` when `NUR_VAULT` DO is bound.
+ * - Each App/Vault (`<apps_id>-<project_id>-<nurdb_uuid>`) lives 100% isolated inside its own
+ *   `NurVaultDO` instance backed by Native DO SQLite (`ctx.storage.sql`, up to 10 GB per vault).
+ * - Legacy pre-upgrade D1 vaults with non-empty `payload_json` auto-migrate transparently into
+ *   their isolated `NurVaultDO` on first access and immediately clear `payload_json` to `''`.
+ * - Project IAM & RBAC supports Google Cloud Console-style team collaboration (`owner`,
+ *   `superadmin`, `admin`, `users`) with granular permission selection enforced server-side.
  */
 
 import {
+  ALL_PROJECT_PERMISSIONS,
   allocateNurdbUuid,
+  canManageTargetRole,
   composeVaultCompositeId,
   computeVaultStorageBytes,
   DEFAULT_DIALECT_RULES,
   executeNurQuery,
+  isAssignableProjectRole,
   mintVaultToken,
+  normalizeProjectPermissions,
   packNurContainer,
   parseVaultCompositeId,
   randomTokenString,
   validateBranchSuffix,
+  validateMemberEmail,
   validateProjectId,
   validateSafeWebhookUrl,
   validateSqlIdentifier,
   verifyAndUnpackNurContainer,
   verifyVaultToken,
+  type AssignableProjectRole,
   type ColumnType,
   type FlowEvent,
   type NurAccountProfile,
   type NurAccountStatus,
   type NurProject,
   type NurProjectSummary,
+  type ProjectMemberRecord,
+  type ProjectPermission,
+  type ProjectRole,
   type TableColumn,
   type TokenRole,
   type VaultDialectRule,
@@ -43,8 +52,10 @@ import {
   type VaultMode,
   type VaultRecord,
   type VaultRelation,
+  type VaultStatus,
   type VaultSummary,
   type VaultTable,
+  type VaultTokenRecord,
 } from '@/shared/nurdb-core';
 import {
   deleteVaultSnapshotsFromR2,
@@ -61,11 +72,31 @@ import { getTokenSigningSecret } from './server-auth';
 
 export type VaultTemplateId = 'blank' | 'ecommerce' | 'game_leaderboard' | 'crm_forms';
 
+export interface ActorIdentity {
+  sub: string;
+  email?: string | null;
+  name?: string | null;
+}
+
+export type ActorInput = string | ActorIdentity;
+
+function normalizeActor(input: ActorInput): { sub: string; email: string | null; name: string } {
+  if (typeof input === 'string') {
+    return { sub: input, email: null, name: '' };
+  }
+  return {
+    sub: input.sub,
+    email: input.email ? input.email.trim().toLowerCase() : null,
+    name: (input.name || '').trim(),
+  };
+}
+
 interface StoreState {
   accounts: Map<string, NurAccountProfile>;
   activeUuids: Set<string>;
   tombstonedUuids: Set<string>;
   projects: Map<string, NurProject>; // key: `${ownerSub}:${projectId}`
+  projectMembers: Map<string, ProjectMemberRecord>; // key: member.id
   vaults: Map<string, VaultRecord>; // key: `${appsId}-${projectId}-${nurdbUuid}`
   revokedTokenIds: Set<string>;
 }
@@ -79,9 +110,13 @@ function getMemoryStore(): StoreState {
       activeUuids: new Set(),
       tombstonedUuids: new Set(),
       projects: new Map(),
+      projectMembers: new Map(),
       vaults: new Map(),
       revokedTokenIds: new Set(),
     };
+  }
+  if (!g.__nurdbStoreV2.projectMembers) {
+    g.__nurdbStoreV2.projectMembers = new Map();
   }
   return g.__nurdbStoreV2;
 }
@@ -117,17 +152,56 @@ interface ProjectDbRow {
   updated_at: string;
 }
 
-interface VaultDbRow {
+interface ProjectMemberDbRow {
+  id: string;
+  project_owner_sub: string;
+  project_id: string;
+  member_email: string;
+  member_sub: string | null;
+  display_name: string;
+  role: string;
+  permissions_json: string;
+  invited_by_sub: string;
+  invited_by_email: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface VaultCatalogDbRow {
   id: string;
   owner_sub: string;
   project_id: string;
   apps_id: string;
   nurdb_uuid: string;
+  name: string;
+  description: string;
+  mode: string;
   status: string;
+  region_label: string;
+  parent_vault_id: string | null;
+  branch_name: string;
+  cow_fork_ms: number | null;
   expires_at: string | null;
+  created_at: string;
   updated_at: string;
+  table_count: number;
+  row_count: number;
+  storage_bytes: number;
+  queries_run: number;
+  rows_read: number;
+  rows_written: number;
+  tokens_json: string;
+  dialect_enabled: number;
   payload_json: string;
 }
+
+const VAULT_CATALOG_SELECT = `SELECT
+  id, owner_sub, project_id, apps_id, nurdb_uuid,
+  name, description, mode, status, region_label,
+  parent_vault_id, branch_name, cow_fork_ms, expires_at,
+  created_at, updated_at, table_count, row_count, storage_bytes,
+  queries_run, rows_read, rows_written, tokens_json, dialect_enabled, payload_json
+FROM nurdb_vaults`;
 
 function rowToAccount(row: AccountDbRow): NurAccountProfile {
   const status: NurAccountStatus =
@@ -154,9 +228,46 @@ function rowToProject(row: ProjectDbRow): NurProject {
   };
 }
 
-function parseVaultRow(row: VaultDbRow): VaultRecord | null {
+function rowToProjectMember(row: ProjectMemberDbRow): ProjectMemberRecord {
+  const role: AssignableProjectRole = isAssignableProjectRole(row.role) ? row.role : 'users';
+  let parsedPerms: string[] = [];
   try {
-    const parsed = JSON.parse(row.payload_json) as VaultRecord;
+    const raw = JSON.parse(row.permissions_json);
+    if (Array.isArray(raw)) parsedPerms = raw.map(String);
+  } catch {
+    // fallback to role defaults
+  }
+  return {
+    id: row.id,
+    projectOwnerSub: row.project_owner_sub,
+    projectId: row.project_id,
+    memberEmail: row.member_email,
+    memberSub: row.member_sub ?? null,
+    displayName: row.display_name || '',
+    role,
+    permissions: normalizeProjectPermissions(role, parsedPerms),
+    invitedBySub: row.invited_by_sub,
+    invitedByEmail: row.invited_by_email || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function parseTokensJson(raw: string): VaultTokenRecord[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as VaultTokenRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseLegacyPayload(payloadJson: string): VaultRecord | null {
+  if (!payloadJson || payloadJson.trim().length < 2) return null;
+  try {
+    const parsed = JSON.parse(payloadJson) as VaultRecord;
+    if (!parsed || typeof parsed.id !== 'string') return null;
     if (
       parsed.status !== 'suspended' &&
       parsed.expiresAt &&
@@ -170,16 +281,132 @@ function parseVaultRow(row: VaultDbRow): VaultRecord | null {
   }
 }
 
-async function saveVaultToD1(db: D1DatabaseLike, vault: VaultRecord): Promise<void> {
+function catalogRowToSummary(
+  row: VaultCatalogDbRow,
+  accountStatus: NurAccountStatus,
+  branchCount: number,
+  access?: { role: ProjectRole; permissions: ProjectPermission[] }
+): VaultSummary {
+  const legacy =
+    (!row.name && row.payload_json) || (row.table_count === 0 && row.payload_json)
+      ? parseLegacyPayload(row.payload_json)
+      : null;
+
+  const tokens =
+    row.tokens_json && row.tokens_json !== '[]'
+      ? parseTokensJson(row.tokens_json)
+      : legacy?.tokens ?? [];
+  const activeTokenCount = tokens.filter((t) => !t.revokedAt).length;
+
+  const rawStatus = (legacy?.status || row.status || 'active') as VaultStatus;
+  const expiresAt = row.expires_at ?? legacy?.expiresAt ?? null;
+  let effectiveStatus: VaultStatus = rawStatus;
+  if (accountStatus === 'suspended') {
+    effectiveStatus = 'suspended';
+  } else if (
+    effectiveStatus !== 'suspended' &&
+    expiresAt &&
+    new Date(expiresAt).getTime() <= Date.now()
+  ) {
+    effectiveStatus = 'expired';
+  }
+
+  const tableCount =
+    Number(row.table_count) > 0 || !legacy ? Number(row.table_count) || 0 : legacy.tables.length;
+  const rowCount =
+    Number(row.row_count) > 0 || !legacy
+      ? Number(row.row_count) || 0
+      : legacy.tables.reduce((acc, t) => acc + t.rows.length, 0);
+  const storageBytes =
+    Number(row.storage_bytes) > 0 || !legacy
+      ? Number(row.storage_bytes) || 0
+      : legacy.metrics.storageBytes;
+  const queriesRun =
+    Number(row.queries_run) > 0 || !legacy
+      ? Number(row.queries_run) || 0
+      : legacy.metrics.queriesRun;
+  const rowsRead =
+    Number(row.rows_read) > 0 || !legacy ? Number(row.rows_read) || 0 : legacy.metrics.rowsRead;
+  const rowsWritten =
+    Number(row.rows_written) > 0 || !legacy
+      ? Number(row.rows_written) || 0
+      : legacy.metrics.rowsWritten;
+
+  return {
+    id: row.id,
+    appsId: row.apps_id,
+    projectId: row.project_id,
+    nurdbUuid: row.nurdb_uuid,
+    ownerSub: row.owner_sub,
+    name: row.name || legacy?.name || row.apps_id,
+    description: row.description || legacy?.description || '',
+    mode: ((row.mode || legacy?.mode) === 'ephemeral' ? 'ephemeral' : 'permanent') as VaultMode,
+    status: effectiveStatus,
+    regionLabel: row.region_label || legacy?.regionLabel || 'Asia Tenggara',
+    parentVaultId: row.parent_vault_id ?? legacy?.parentVaultId ?? null,
+    branchName: row.branch_name || legacy?.branchName || 'main',
+    cowForkMs: row.cow_fork_ms ?? legacy?.cowForkMs ?? null,
+    expiresAt,
+    createdAt: row.created_at || legacy?.createdAt || row.updated_at,
+    updatedAt: row.updated_at,
+    tableCount,
+    rowCount,
+    branchCount,
+    activeTokenCount,
+    metrics: {
+      rowsRead,
+      rowsWritten,
+      queriesRun,
+      storageBytes,
+    },
+    accessRole: access?.role,
+    permissions: access?.permissions,
+  };
+}
+
+/**
+ * Persists a vault's thin metadata catalog row in D1 `nurdb_vaults`.
+ * When `storeFullPayloadFallback` is false (production Cloudflare Workers with `NUR_VAULT` DO),
+ * `payload_json` is written as `''` so ZERO user table rows ever live in D1 master.
+ */
+async function saveVaultCatalogToD1(
+  db: D1DatabaseLike,
+  vault: VaultRecord,
+  storeFullPayloadFallback: boolean
+): Promise<void> {
+  const tableCount = vault.tables.length;
+  const rowCount = vault.tables.reduce((acc, t) => acc + t.rows.length, 0);
+  const storageBytes = vault.metrics.storageBytes || computeVaultStorageBytes(vault);
+  const payloadJson = storeFullPayloadFallback ? JSON.stringify(vault) : '';
+
   await db
     .prepare(
       `INSERT INTO nurdb_vaults (
-        id, owner_sub, project_id, apps_id, nurdb_uuid, status, expires_at, updated_at, payload_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, owner_sub, project_id, apps_id, nurdb_uuid,
+        name, description, mode, status, region_label,
+        parent_vault_id, branch_name, cow_fork_ms, expires_at,
+        created_at, updated_at, table_count, row_count, storage_bytes,
+        queries_run, rows_read, rows_written, tokens_json, dialect_enabled, payload_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        description = excluded.description,
+        mode = excluded.mode,
         status = excluded.status,
+        region_label = excluded.region_label,
+        parent_vault_id = excluded.parent_vault_id,
+        branch_name = excluded.branch_name,
+        cow_fork_ms = excluded.cow_fork_ms,
         expires_at = excluded.expires_at,
         updated_at = excluded.updated_at,
+        table_count = excluded.table_count,
+        row_count = excluded.row_count,
+        storage_bytes = excluded.storage_bytes,
+        queries_run = excluded.queries_run,
+        rows_read = excluded.rows_read,
+        rows_written = excluded.rows_written,
+        tokens_json = excluded.tokens_json,
+        dialect_enabled = excluded.dialect_enabled,
         payload_json = excluded.payload_json`
     )
     .bind(
@@ -188,52 +415,146 @@ async function saveVaultToD1(db: D1DatabaseLike, vault: VaultRecord): Promise<vo
       vault.projectId,
       vault.appsId,
       vault.nurdbUuid,
+      vault.name,
+      vault.description || '',
+      vault.mode,
       vault.status,
+      vault.regionLabel || 'Asia Tenggara',
+      vault.parentVaultId,
+      vault.branchName || 'main',
+      vault.cowForkMs,
       vault.expiresAt,
+      vault.createdAt,
       vault.updatedAt,
-      JSON.stringify(vault)
+      tableCount,
+      rowCount,
+      storageBytes,
+      vault.metrics.queriesRun,
+      vault.metrics.rowsRead,
+      vault.metrics.rowsWritten,
+      JSON.stringify(vault.tokens),
+      vault.dialectEnabled ? 1 : 0,
+      payloadJson
     )
     .run();
 }
 
-async function loadOwnedVaultsD1(db: D1DatabaseLike, ownerSub: string): Promise<VaultRecord[]> {
-  const res = await db
-    .prepare(
-      `SELECT id, owner_sub, project_id, apps_id, nurdb_uuid, status, expires_at, updated_at, payload_json
-       FROM nurdb_vaults WHERE owner_sub = ? ORDER BY updated_at DESC`
-    )
-    .bind(ownerSub)
-    .all<VaultDbRow>();
-  const out: VaultRecord[] = [];
-  for (const row of res.results ?? []) {
-    const v = parseVaultRow(row);
-    if (v) out.push(v);
-  }
-  return out;
-}
-
-async function loadVaultByIdD1(db: D1DatabaseLike, vaultId: string): Promise<VaultRecord | null> {
-  const row = await db
-    .prepare(
-      `SELECT id, owner_sub, project_id, apps_id, nurdb_uuid, status, expires_at, updated_at, payload_json
-       FROM nurdb_vaults WHERE id = ? LIMIT 1`
-    )
+async function loadVaultCatalogRowByIdD1(
+  db: D1DatabaseLike,
+  vaultId: string
+): Promise<VaultCatalogDbRow | null> {
+  return db
+    .prepare(`${VAULT_CATALOG_SELECT} WHERE id = ? LIMIT 1`)
     .bind(vaultId)
-    .first<VaultDbRow>();
-  if (!row) return null;
-  return parseVaultRow(row);
+    .first<VaultCatalogDbRow>();
 }
 
+async function loadVaultCatalogRowsForProjectD1(
+  db: D1DatabaseLike,
+  ownerSub: string,
+  projectId?: string
+): Promise<VaultCatalogDbRow[]> {
+  if (projectId) {
+    const res = await db
+      .prepare(
+        `${VAULT_CATALOG_SELECT} WHERE owner_sub = ? AND project_id = ? ORDER BY updated_at DESC`
+      )
+      .bind(ownerSub, projectId)
+      .all<VaultCatalogDbRow>();
+    return res.results ?? [];
+  }
+  const res = await db
+    .prepare(`${VAULT_CATALOG_SELECT} WHERE owner_sub = ? ORDER BY updated_at DESC`)
+    .bind(ownerSub)
+    .all<VaultCatalogDbRow>();
+  return res.results ?? [];
+}
+
+/**
+ * Persists mutations authoritatively into the vault's isolated Native SQLite `NurVaultDO`
+ * (`ctx.storage.sql`) and writes ONLY thin summary metadata to D1 master (`payload_json = ''`).
+ */
 async function persistVaultMutation(
   bindings: NurdbCloudflareBindings,
   vault: VaultRecord
 ): Promise<void> {
+  vault.metrics.storageBytes = computeVaultStorageBytes(vault);
+  let storedInDo = false;
+  if (bindings.vaultDo) {
+    const doSync = await syncVaultToDurableObject(bindings.vaultDo, vault);
+    storedInDo = doSync.ok;
+    if (typeof doSync.storageBytes === 'number' && doSync.storageBytes > 0) {
+      vault.metrics.storageBytes = doSync.storageBytes;
+    }
+  }
+
   if (bindings.db) {
-    await saveVaultToD1(bindings.db, vault);
+    // Store empty payload_json whenever DO holds authoritative native SQLite state!
+    await saveVaultCatalogToD1(bindings.db, vault, !storedInDo);
   } else {
     getMemoryStore().vaults.set(vault.id, vault);
   }
-  await syncVaultToDurableObject(bindings.vaultDo, vault);
+}
+
+/**
+ * Hydrates a full `VaultRecord` from its authoritative isolated `NurVaultDO` instance.
+ * Automatically migrates pre-upgrade D1 rows that still have `payload_json` into DO SQLite
+ * and clears `payload_json` from D1.
+ */
+async function loadAuthoritativeVault(
+  bindings: NurdbCloudflareBindings,
+  vaultId: string,
+  catalogRow?: VaultCatalogDbRow | null
+): Promise<VaultRecord | null> {
+  if (!bindings.db) {
+    const store = getMemoryStore();
+    purgeExpiredMemoryVaults(store);
+    return store.vaults.get(vaultId) ?? null;
+  }
+
+  const row = catalogRow ?? (await loadVaultCatalogRowByIdD1(bindings.db, vaultId));
+  if (!row) return null;
+
+  const legacyVault = parseLegacyPayload(row.payload_json);
+
+  if (bindings.vaultDo) {
+    const doState = await readVaultFromDurableObject(bindings.vaultDo, vaultId);
+    if (doState.status === 'ok') {
+      const vault = doState.vault;
+      // Preserve authoritative catalog status (e.g. account hold) and token metadata
+      if (row.status === 'suspended') {
+        vault.status = 'suspended';
+      } else if (vault.expiresAt && new Date(vault.expiresAt).getTime() <= Date.now()) {
+        vault.status = 'expired';
+      }
+      // Refresh thin D1 catalog counters if DO was mutated externally on *.nurdb.tech or still had legacy payload
+      const doUpdated = Date.parse(vault.updatedAt || '');
+      const d1Updated = Date.parse(row.updated_at || '');
+      if (
+        row.payload_json.length > 0 ||
+        (Number.isFinite(doUpdated) && (!Number.isFinite(d1Updated) || doUpdated > d1Updated))
+      ) {
+        await saveVaultCatalogToD1(bindings.db, vault, false);
+      }
+      return vault;
+    }
+
+    if (doState.status === 'not_found' && legacyVault) {
+      // Zero-downtime legacy migration: move payload_json -> isolated DO native SQLite, clear D1 payload
+      const migrated = await syncVaultToDurableObject(bindings.vaultDo, legacyVault);
+      if (migrated.ok) {
+        await saveVaultCatalogToD1(bindings.db, legacyVault, false);
+      }
+      return legacyVault;
+    }
+  }
+
+  // Fallback when DO is not bound (local D1-only test) or temporarily unavailable with legacy snapshot
+  if (legacyVault) {
+    return legacyVault;
+  }
+
+  return null;
 }
 
 function buildTemplatePayload(
@@ -564,7 +885,6 @@ export async function activateNurAccount(ownerSub: string): Promise<{
     return { ok: true, account: existing, wasReactivated: false };
   }
 
-  // Reactivating a temporarily suspended/held account keeps the EXACT same nurdb_uuid & all DB data!
   if (existing.status === 'suspended' && existing.nurdbUuid) {
     const updated: NurAccountProfile = {
       ...existing,
@@ -582,13 +902,15 @@ export async function activateNurAccount(ownerSub: string): Promise<{
         .bind(nowIso, ownerSub)
         .run();
 
-      const ownedVaults = await loadOwnedVaultsD1(bindings.db, ownerSub);
-      for (const v of ownedVaults) {
-        if (v.status === 'suspended') {
-          v.status =
-            v.expiresAt && new Date(v.expiresAt).getTime() <= Date.now() ? 'expired' : 'active';
-          v.updatedAt = nowIso;
-          await saveVaultToD1(bindings.db, v);
+      const rows = await loadVaultCatalogRowsForProjectD1(bindings.db, ownerSub);
+      for (const r of rows) {
+        if (r.status === 'suspended') {
+          const nextStatus: VaultStatus =
+            r.expires_at && new Date(r.expires_at).getTime() <= Date.now() ? 'expired' : 'active';
+          await bindings.db
+            .prepare(`UPDATE nurdb_vaults SET status = ?, updated_at = ? WHERE id = ?`)
+            .bind(nextStatus, nowIso, r.id)
+            .run();
         }
       }
     } else {
@@ -609,7 +931,6 @@ export async function activateNurAccount(ownerSub: string): Promise<{
     return { ok: true, account: updated, wasReactivated: true };
   }
 
-  // Fresh activation: allocate unique public nurdb_uuid (starts at 8 chars, auto-grows 9, 10...; never reclaims tombstones)
   let activeUuids: Set<string>;
   let tombstonedUuids: Set<string>;
 
@@ -698,15 +1019,13 @@ export async function suspendNurAccount(
       .bind(nowIso, nowIso, ownerSub)
       .run();
 
-    // Hold all user vaults without deleting ANY data
-    const ownedVaults = await loadOwnedVaultsD1(bindings.db, ownerSub);
-    for (const v of ownedVaults) {
-      if (v.status === 'active') {
-        v.status = 'suspended';
-        v.updatedAt = nowIso;
-        await saveVaultToD1(bindings.db, v);
-      }
-    }
+    await bindings.db
+      .prepare(
+        `UPDATE nurdb_vaults SET status = 'suspended', updated_at = ?
+         WHERE owner_sub = ? AND status = 'active'`
+      )
+      .bind(nowIso, ownerSub)
+      .run();
   } else {
     const store = getMemoryStore();
     store.accounts.set(ownerSub, updated);
@@ -717,7 +1036,6 @@ export async function suspendNurAccount(
     }
   }
 
-  // Enforce immediate edge Hold on *.nurdb.tech without touching Durable Object data
   if (bindings.kv) {
     await bindings.kv.put(`hold:${existing.nurdbUuid}`, nowIso).catch(() => {});
   }
@@ -725,10 +1043,6 @@ export async function suspendNurAccount(
   return { ok: true, account: updated };
 }
 
-/**
- * Deletes ONLY the user's NurDB service account & databases (never touches their main VZ Account).
- * Permanently tombstones the old `nurdb_uuid` so it can NEVER be reclaimed or reissued.
- */
 export async function deleteNurAccount(ownerSub: string): Promise<
   | { ok: true; account: NurAccountProfile; tombstonedUuid: string }
   | { ok: false; error: string; status: number }
@@ -752,9 +1066,8 @@ export async function deleteNurAccount(ownerSub: string): Promise<
   };
 
   if (bindings.db) {
-    const ownedVaults = await loadOwnedVaultsD1(bindings.db, ownerSub);
+    const ownedRows = await loadVaultCatalogRowsForProjectD1(bindings.db, ownerSub);
 
-    // Tombstone forever in D1
     await bindings.db
       .prepare(
         `INSERT OR IGNORE INTO nurdb_uuid_tombstones (nurdb_uuid, former_owner_sub, deleted_at)
@@ -763,25 +1076,33 @@ export async function deleteNurAccount(ownerSub: string): Promise<
       .bind(oldUuid, ownerSub, nowIso)
       .run();
 
-    // Revoke all tokens & purge Durable Objects
-    for (const vault of ownedVaults) {
-      for (const tok of vault.tokens) {
+    for (const row of ownedRows) {
+      const legacy = parseLegacyPayload(row.payload_json);
+      const tokens =
+        row.tokens_json && row.tokens_json !== '[]'
+          ? parseTokensJson(row.tokens_json)
+          : legacy?.tokens ?? [];
+      for (const tok of tokens) {
         await bindings.db
           .prepare(
             `INSERT OR IGNORE INTO nurdb_revoked_tokens (token_id, vault_id, revoked_at)
              VALUES (?, ?, ?)`
           )
-          .bind(tok.id, vault.id, nowIso)
+          .bind(tok.id, row.id, nowIso)
           .run();
         if (bindings.kv) {
           await bindings.kv.put(`revoked:${tok.id}`, nowIso).catch(() => {});
         }
       }
-      await purgeVaultFromDurableObject(bindings.vaultDo, vault.id);
-      await deleteVaultSnapshotsFromR2(bindings.r2, ownerSub, vault.id);
+      await purgeVaultFromDurableObject(bindings.vaultDo, row.id);
+      await deleteVaultSnapshotsFromR2(bindings.r2, ownerSub, row.id);
     }
 
     await bindings.db.prepare(`DELETE FROM nurdb_vaults WHERE owner_sub = ?`).bind(ownerSub).run();
+    await bindings.db
+      .prepare(`DELETE FROM nurdb_project_members WHERE project_owner_sub = ?`)
+      .bind(ownerSub)
+      .run();
     await bindings.db
       .prepare(`DELETE FROM nurdb_projects WHERE owner_sub = ?`)
       .bind(ownerSub)
@@ -807,6 +1128,11 @@ export async function deleteNurAccount(ownerSub: string): Promise<
           store.revokedTokenIds.add(tok.id);
         }
         store.vaults.delete(vid);
+      }
+    }
+    for (const [mid, m] of Array.from(store.projectMembers.entries())) {
+      if (m.projectOwnerSub === ownerSub) {
+        store.projectMembers.delete(mid);
       }
     }
     for (const [pkey, proj] of Array.from(store.projects.entries())) {
@@ -854,57 +1180,317 @@ async function assertAccountActive(
 }
 
 // ---------------------------------------------------------------------------
-// Project CRUD (`project_id`)
+// Project IAM & RBAC Resolution (Owner / Superadmin / Admin / Users)
 // ---------------------------------------------------------------------------
 
-export async function listProjectsForOwner(ownerSub: string): Promise<NurProjectSummary[]> {
-  const bindings = await getReadyBindings();
-  const account = await getAccountInternal(bindings, ownerSub);
-  if (account.status === 'not_activated' || !account.nurdbUuid) {
-    return [];
+interface ProjectAccessContext {
+  project: NurProject;
+  role: ProjectRole;
+  permissions: ProjectPermission[];
+  isOwner: boolean;
+  ownerAccount: NurAccountProfile;
+}
+
+function hasPerm(ctx: ProjectAccessContext, perm: ProjectPermission): boolean {
+  return ctx.role === 'owner' || ctx.permissions.includes(perm);
+}
+
+async function listMembershipsForActor(
+  bindings: NurdbCloudflareBindings,
+  actor: { sub: string; email: string | null; name: string }
+): Promise<ProjectMemberRecord[]> {
+  if (bindings.db) {
+    const rows = actor.email
+      ? await bindings.db
+          .prepare(
+            `SELECT * FROM nurdb_project_members
+             WHERE member_sub = ? OR LOWER(member_email) = ?
+             ORDER BY updated_at DESC`
+          )
+          .bind(actor.sub, actor.email)
+          .all<ProjectMemberDbRow>()
+      : await bindings.db
+          .prepare(
+            `SELECT * FROM nurdb_project_members
+             WHERE member_sub = ?
+             ORDER BY updated_at DESC`
+          )
+          .bind(actor.sub)
+          .all<ProjectMemberDbRow>();
+
+    const members = (rows.results ?? []).map(rowToProjectMember);
+    // Auto-bind member_sub when an invited collaborator signs in by email
+    for (const m of members) {
+      if (!m.memberSub && actor.email && m.memberEmail.toLowerCase() === actor.email) {
+        m.memberSub = actor.sub;
+        if (!m.displayName && actor.name) m.displayName = actor.name;
+        await bindings.db
+          .prepare(
+            `UPDATE nurdb_project_members
+             SET member_sub = ?, display_name = CASE WHEN display_name = '' THEN ? ELSE display_name END
+             WHERE id = ?`
+          )
+          .bind(actor.sub, actor.name, m.id)
+          .run()
+          .catch(() => {});
+      }
+    }
+    return members;
   }
 
-  let projects: NurProject[];
-  let ownedVaults: VaultRecord[];
+  const store = getMemoryStore();
+  const out: ProjectMemberRecord[] = [];
+  for (const m of store.projectMembers.values()) {
+    const matchSub = m.memberSub === actor.sub;
+    const matchEmail = Boolean(actor.email && m.memberEmail.toLowerCase() === actor.email);
+    if (matchSub || matchEmail) {
+      if (!m.memberSub && matchEmail) {
+        m.memberSub = actor.sub;
+        if (!m.displayName && actor.name) m.displayName = actor.name;
+      }
+      out.push(m);
+    }
+  }
+  return out;
+}
 
+async function loadProjectRecordInternal(
+  bindings: NurdbCloudflareBindings,
+  ownerSub: string,
+  projectId: string
+): Promise<NurProject | null> {
   if (bindings.db) {
-    const pRes = await bindings.db
+    const row = await bindings.db
       .prepare(
         `SELECT owner_sub, project_id, name, description, nurdb_uuid, created_at, updated_at
-         FROM nurdb_projects WHERE owner_sub = ? ORDER BY updated_at DESC`
+         FROM nurdb_projects WHERE owner_sub = ? AND project_id = ? LIMIT 1`
       )
-      .bind(ownerSub)
-      .all<ProjectDbRow>();
-    projects = (pRes.results ?? []).map(rowToProject);
-    ownedVaults = await loadOwnedVaultsD1(bindings.db, ownerSub);
-  } else {
-    const store = getMemoryStore();
-    projects = Array.from(store.projects.values()).filter((p) => p.ownerSub === ownerSub);
-    ownedVaults = Array.from(store.vaults.values()).filter((v) => v.ownerSub === ownerSub);
+      .bind(ownerSub, projectId)
+      .first<ProjectDbRow>();
+    return row ? rowToProject(row) : null;
+  }
+  return getMemoryStore().projects.get(projectKey(ownerSub, projectId)) ?? null;
+}
+
+async function resolveProjectAccess(
+  bindings: NurdbCloudflareBindings,
+  actorInput: ActorInput,
+  projectId: string,
+  preferredOwnerSub?: string | null
+): Promise<ProjectAccessContext | null> {
+  const actor = normalizeActor(actorInput);
+  const cleanProjectId = projectId.trim().toLowerCase();
+  if (!cleanProjectId) return null;
+
+  // 1. Direct owner match
+  if (!preferredOwnerSub || preferredOwnerSub === actor.sub) {
+    const ownedProject = await loadProjectRecordInternal(bindings, actor.sub, cleanProjectId);
+    if (ownedProject) {
+      const ownerAccount = await getAccountInternal(bindings, actor.sub);
+      return {
+        project: ownedProject,
+        role: 'owner',
+        permissions: [...ALL_PROJECT_PERMISSIONS],
+        isOwner: true,
+        ownerAccount,
+      };
+    }
   }
 
-  return projects
-    .map((p) => {
-      const projVaults = ownedVaults.filter((v) => v.projectId === p.projectId);
-      const rowCount = projVaults.reduce(
+  // 2. Shared Project IAM membership match
+  const memberships = await listMembershipsForActor(bindings, actor);
+  const matched = memberships.find(
+    (m) =>
+      m.projectId === cleanProjectId &&
+      (!preferredOwnerSub || m.projectOwnerSub === preferredOwnerSub)
+  );
+  if (!matched) return null;
+
+  const sharedProject = await loadProjectRecordInternal(
+    bindings,
+    matched.projectOwnerSub,
+    cleanProjectId
+  );
+  if (!sharedProject) return null;
+
+  const ownerAccount = await getAccountInternal(bindings, matched.projectOwnerSub);
+  return {
+    project: sharedProject,
+    role: matched.role,
+    permissions: matched.permissions,
+    isOwner: false,
+    ownerAccount,
+  };
+}
+
+async function resolveVaultAccessInternal(
+  bindings: NurdbCloudflareBindings,
+  actorInput: ActorInput,
+  vaultId: string
+): Promise<{
+  vault: VaultRecord;
+  access: ProjectAccessContext;
+} | null> {
+  if (bindings.db) {
+    const catalogRow = await loadVaultCatalogRowByIdD1(bindings.db, vaultId);
+    if (!catalogRow) return null;
+    const access = await resolveProjectAccess(
+      bindings,
+      actorInput,
+      catalogRow.project_id,
+      catalogRow.owner_sub
+    );
+    if (!access) return null;
+    const vault = await loadAuthoritativeVault(bindings, vaultId, catalogRow);
+    if (!vault) return null;
+    return { vault, access };
+  }
+
+  const store = getMemoryStore();
+  purgeExpiredMemoryVaults(store);
+  const vault = store.vaults.get(vaultId);
+  if (!vault) return null;
+  const access = await resolveProjectAccess(bindings, actorInput, vault.projectId, vault.ownerSub);
+  if (!access) return null;
+  return { vault, access };
+}
+
+function forbiddenPermission(perm: ProjectPermission): {
+  ok: false;
+  error: string;
+  code: string;
+  status: number;
+} {
+  return {
+    ok: false,
+    error: `Akses ditolak: izin "${perm}" diperlukan untuk melakukan tindakan ini pada Project.`,
+    code: 'RBAC_FORBIDDEN',
+    status: 403,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Project CRUD & Shared Project Discovery (`project_id`)
+// ---------------------------------------------------------------------------
+
+export async function listProjectsForOwner(actorInput: ActorInput): Promise<NurProjectSummary[]> {
+  const actor = normalizeActor(actorInput);
+  const bindings = await getReadyBindings();
+  const account = await getAccountInternal(bindings, actor.sub);
+
+  const collected: Array<{
+    project: NurProject;
+    role: ProjectRole;
+    permissions: ProjectPermission[];
+    isShared: boolean;
+  }> = [];
+  const seenKeys = new Set<string>();
+
+  if (account.status !== 'not_activated' && account.nurdbUuid) {
+    let ownedProjects: NurProject[];
+    if (bindings.db) {
+      const pRes = await bindings.db
+        .prepare(
+          `SELECT owner_sub, project_id, name, description, nurdb_uuid, created_at, updated_at
+           FROM nurdb_projects WHERE owner_sub = ? ORDER BY updated_at DESC`
+        )
+        .bind(actor.sub)
+        .all<ProjectDbRow>();
+      ownedProjects = (pRes.results ?? []).map(rowToProject);
+    } else {
+      ownedProjects = Array.from(getMemoryStore().projects.values()).filter(
+        (p) => p.ownerSub === actor.sub
+      );
+    }
+    for (const p of ownedProjects) {
+      const key = projectKey(p.ownerSub, p.projectId);
+      seenKeys.add(key);
+      collected.push({
+        project: p,
+        role: 'owner',
+        permissions: [...ALL_PROJECT_PERMISSIONS],
+        isShared: false,
+      });
+    }
+  }
+
+  // Include shared projects where actor is an invited member (superadmin / admin / users)
+  const memberships = await listMembershipsForActor(bindings, actor);
+  for (const m of memberships) {
+    const key = projectKey(m.projectOwnerSub, m.projectId);
+    if (seenKeys.has(key)) continue;
+    const sharedProj = await loadProjectRecordInternal(bindings, m.projectOwnerSub, m.projectId);
+    if (!sharedProj) continue;
+    seenKeys.add(key);
+    collected.push({
+      project: sharedProj,
+      role: m.role,
+      permissions: m.permissions,
+      isShared: true,
+    });
+  }
+
+  const summaries: NurProjectSummary[] = [];
+  for (const entry of collected) {
+    const p = entry.project;
+    let appCount = 0;
+    let rowCount = 0;
+    let storageBytes = 0;
+    let memberCount = 1; // includes owner
+
+    if (bindings.db) {
+      const vRows = await loadVaultCatalogRowsForProjectD1(bindings.db, p.ownerSub, p.projectId);
+      appCount = vRows.length;
+      for (const vr of vRows) {
+        const sum = catalogRowToSummary(vr, 'active', 0);
+        rowCount += sum.rowCount;
+        storageBytes += sum.metrics.storageBytes;
+      }
+      const mCnt = await bindings.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM nurdb_project_members
+           WHERE project_owner_sub = ? AND project_id = ?`
+        )
+        .bind(p.ownerSub, p.projectId)
+        .first<{ cnt: number }>();
+      memberCount = 1 + (Number(mCnt?.cnt) || 0);
+    } else {
+      const store = getMemoryStore();
+      const projVaults = Array.from(store.vaults.values()).filter(
+        (v) => v.ownerSub === p.ownerSub && v.projectId === p.projectId
+      );
+      appCount = projVaults.length;
+      rowCount = projVaults.reduce(
         (acc, v) => acc + v.tables.reduce((tAcc, t) => tAcc + t.rows.length, 0),
         0
       );
-      const storageBytes = projVaults.reduce((acc, v) => acc + v.metrics.storageBytes, 0);
-      return {
-        ...p,
-        appCount: projVaults.length,
-        rowCount,
-        storageBytes,
-      };
-    })
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      storageBytes = projVaults.reduce((acc, v) => acc + v.metrics.storageBytes, 0);
+      const extraMembers = Array.from(store.projectMembers.values()).filter(
+        (m) => m.projectOwnerSub === p.ownerSub && m.projectId === p.projectId
+      ).length;
+      memberCount = 1 + extraMembers;
+    }
+
+    summaries.push({
+      ...p,
+      appCount,
+      rowCount,
+      storageBytes,
+      accessRole: entry.role,
+      permissions: entry.permissions,
+      isShared: entry.isShared,
+      memberCount,
+    });
+  }
+
+  return summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 export async function createProjectRecord(
-  ownerSub: string,
+  actorInput: ActorInput,
   input: { projectId: string; name: string; description?: string }
 ): Promise<{ ok: true; project: NurProject } | { ok: false; error: string; status: number }> {
+  const ownerSub = normalizeActor(actorInput).sub;
   const bindings = await getReadyBindings();
   const activeCheck = await assertAccountActive(bindings, ownerSub);
   if (!activeCheck.ok) {
@@ -1008,77 +1594,485 @@ export async function createProjectRecord(
 }
 
 export async function deleteProjectRecord(
-  ownerSub: string,
-  projectId: string
+  actorInput: ActorInput,
+  projectId: string,
+  preferredOwnerSub?: string | null
 ): Promise<{ ok: true } | { ok: false; error: string; status: number }> {
   const bindings = await getReadyBindings();
-  const activeCheck = await assertAccountActive(bindings, ownerSub);
+  const access = await resolveProjectAccess(bindings, actorInput, projectId, preferredOwnerSub);
+  if (!access) {
+    return { ok: false, error: 'Project tidak ditemukan.', status: 404 };
+  }
+  if (!hasPerm(access, 'project.delete')) {
+    return forbiddenPermission('project.delete');
+  }
+  const activeCheck = await assertAccountActive(bindings, access.project.ownerSub);
   if (!activeCheck.ok) {
     return { ok: false, error: activeCheck.error, status: activeCheck.status };
   }
 
+  const targetOwnerSub = access.project.ownerSub;
+  const cleanProjectId = access.project.projectId;
   const nowIso = new Date().toISOString();
 
   if (bindings.db) {
-    const exists = await bindings.db
-      .prepare(`SELECT project_id FROM nurdb_projects WHERE owner_sub = ? AND project_id = ? LIMIT 1`)
-      .bind(ownerSub, projectId)
-      .first<{ project_id: string }>();
-    if (!exists) {
-      return { ok: false, error: 'Project tidak ditemukan.', status: 404 };
-    }
-
-    const vRes = await bindings.db
-      .prepare(
-        `SELECT id, owner_sub, project_id, apps_id, nurdb_uuid, status, expires_at, updated_at, payload_json
-         FROM nurdb_vaults WHERE owner_sub = ? AND project_id = ?`
-      )
-      .bind(ownerSub, projectId)
-      .all<VaultDbRow>();
-
-    for (const row of vRes.results ?? []) {
-      const vault = parseVaultRow(row);
-      if (vault) {
-        for (const tok of vault.tokens) {
-          await bindings.db
-            .prepare(
-              `INSERT OR IGNORE INTO nurdb_revoked_tokens (token_id, vault_id, revoked_at)
-               VALUES (?, ?, ?)`
-            )
-            .bind(tok.id, vault.id, nowIso)
-            .run();
-          if (bindings.kv) {
-            await bindings.kv.put(`revoked:${tok.id}`, nowIso).catch(() => {});
-          }
+    const vRows = await loadVaultCatalogRowsForProjectD1(bindings.db, targetOwnerSub, cleanProjectId);
+    for (const row of vRows) {
+      const legacy = parseLegacyPayload(row.payload_json);
+      const tokens =
+        row.tokens_json && row.tokens_json !== '[]'
+          ? parseTokensJson(row.tokens_json)
+          : legacy?.tokens ?? [];
+      for (const tok of tokens) {
+        await bindings.db
+          .prepare(
+            `INSERT OR IGNORE INTO nurdb_revoked_tokens (token_id, vault_id, revoked_at)
+             VALUES (?, ?, ?)`
+          )
+          .bind(tok.id, row.id, nowIso)
+          .run();
+        if (bindings.kv) {
+          await bindings.kv.put(`revoked:${tok.id}`, nowIso).catch(() => {});
         }
       }
       await purgeVaultFromDurableObject(bindings.vaultDo, row.id);
-      await deleteVaultSnapshotsFromR2(bindings.r2, ownerSub, row.id);
+      await deleteVaultSnapshotsFromR2(bindings.r2, targetOwnerSub, row.id);
     }
 
     await bindings.db
       .prepare(`DELETE FROM nurdb_vaults WHERE owner_sub = ? AND project_id = ?`)
-      .bind(ownerSub, projectId)
+      .bind(targetOwnerSub, cleanProjectId)
+      .run();
+    await bindings.db
+      .prepare(`DELETE FROM nurdb_project_members WHERE project_owner_sub = ? AND project_id = ?`)
+      .bind(targetOwnerSub, cleanProjectId)
       .run();
     await bindings.db
       .prepare(`DELETE FROM nurdb_projects WHERE owner_sub = ? AND project_id = ?`)
-      .bind(ownerSub, projectId)
+      .bind(targetOwnerSub, cleanProjectId)
       .run();
   } else {
     const store = getMemoryStore();
-    const key = projectKey(ownerSub, projectId);
-    if (!store.projects.has(key)) {
-      return { ok: false, error: 'Project tidak ditemukan.', status: 404 };
-    }
     for (const [vid, vault] of Array.from(store.vaults.entries())) {
-      if (vault.ownerSub === ownerSub && vault.projectId === projectId) {
+      if (vault.ownerSub === targetOwnerSub && vault.projectId === cleanProjectId) {
         for (const tok of vault.tokens) {
           store.revokedTokenIds.add(tok.id);
         }
         store.vaults.delete(vid);
       }
     }
-    store.projects.delete(key);
+    for (const [mid, m] of Array.from(store.projectMembers.entries())) {
+      if (m.projectOwnerSub === targetOwnerSub && m.projectId === cleanProjectId) {
+        store.projectMembers.delete(mid);
+      }
+    }
+    store.projects.delete(projectKey(targetOwnerSub, cleanProjectId));
+  }
+
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Project IAM & RBAC Member Management (Google Cloud Console Style)
+// ---------------------------------------------------------------------------
+
+export async function listProjectMembers(
+  actorInput: ActorInput,
+  projectId: string,
+  preferredOwnerSub?: string | null
+): Promise<
+  | {
+      ok: true;
+      project: NurProject;
+      myRole: ProjectRole;
+      myPermissions: ProjectPermission[];
+      ownerSub: string;
+      members: ProjectMemberRecord[];
+    }
+  | { ok: false; error: string; status: number }
+> {
+  const bindings = await getReadyBindings();
+  const access = await resolveProjectAccess(bindings, actorInput, projectId, preferredOwnerSub);
+  if (!access) {
+    return { ok: false, error: 'Project tidak ditemukan atau Anda tidak memiliki akses.', status: 404 };
+  }
+  if (!hasPerm(access, 'iam.read') && !hasPerm(access, 'iam.manage')) {
+    return forbiddenPermission('iam.read');
+  }
+
+  let members: ProjectMemberRecord[];
+  if (bindings.db) {
+    const res = await bindings.db
+      .prepare(
+        `SELECT * FROM nurdb_project_members
+         WHERE project_owner_sub = ? AND project_id = ?
+         ORDER BY created_at DESC`
+      )
+      .bind(access.project.ownerSub, access.project.projectId)
+      .all<ProjectMemberDbRow>();
+    members = (res.results ?? []).map(rowToProjectMember);
+  } else {
+    members = Array.from(getMemoryStore().projectMembers.values())
+      .filter(
+        (m) =>
+          m.projectOwnerSub === access.project.ownerSub && m.projectId === access.project.projectId
+      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  return {
+    ok: true,
+    project: access.project,
+    myRole: access.role,
+    myPermissions: access.permissions,
+    ownerSub: access.project.ownerSub,
+    members,
+  };
+}
+
+export async function upsertProjectMember(
+  actorInput: ActorInput,
+  projectId: string,
+  input: {
+    email: string;
+    displayName?: string;
+    role: string;
+    permissions?: string[];
+    projectOwnerSub?: string | null;
+  }
+): Promise<{ ok: true; member: ProjectMemberRecord } | { ok: false; error: string; status: number }> {
+  const actor = normalizeActor(actorInput);
+  const bindings = await getReadyBindings();
+  const access = await resolveProjectAccess(bindings, actor, projectId, input.projectOwnerSub);
+  if (!access) {
+    return { ok: false, error: 'Project tidak ditemukan.', status: 404 };
+  }
+  if (!hasPerm(access, 'iam.manage')) {
+    return forbiddenPermission('iam.manage');
+  }
+
+  const emailCheck = validateMemberEmail(input.email);
+  if (!emailCheck.valid) {
+    return { ok: false, error: emailCheck.error || 'Email tidak valid.', status: 400 };
+  }
+
+  if (actor.email && emailCheck.normalized === actor.email && access.isOwner) {
+    return {
+      ok: false,
+      error: 'Pemilik asli Project sudah memiliki akses penuh secara permanen.',
+      status: 400,
+    };
+  }
+
+  if (!isAssignableProjectRole(input.role)) {
+    return {
+      ok: false,
+      error: 'Peran harus berupa superadmin, admin, atau users.',
+      status: 400,
+    };
+  }
+
+  if (!canManageTargetRole(access.role, input.role)) {
+    return {
+      ok: false,
+      error: `Peran "${access.role}" tidak diizinkan menetapkan peran "${input.role}".`,
+      status: 403,
+    };
+  }
+
+  const normalizedPerms = normalizeProjectPermissions(input.role, input.permissions);
+  const cleanDisplayName = (input.displayName || '').trim().slice(0, 64);
+  const nowIso = new Date().toISOString();
+
+  if (bindings.db) {
+    const existingRow = await bindings.db
+      .prepare(
+        `SELECT * FROM nurdb_project_members
+         WHERE project_owner_sub = ? AND project_id = ? AND LOWER(member_email) = ? LIMIT 1`
+      )
+      .bind(access.project.ownerSub, access.project.projectId, emailCheck.normalized)
+      .first<ProjectMemberDbRow>();
+
+    if (existingRow) {
+      const existingMember = rowToProjectMember(existingRow);
+      if (!canManageTargetRole(access.role, existingMember.role)) {
+        return {
+          ok: false,
+          error: `Peran "${access.role}" tidak dapat mengubah anggota dengan peran "${existingMember.role}".`,
+          status: 403,
+        };
+      }
+      const nextDisplay = cleanDisplayName || existingMember.displayName;
+      await bindings.db
+        .prepare(
+          `UPDATE nurdb_project_members
+           SET display_name = ?, role = ?, permissions_json = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .bind(nextDisplay, input.role, JSON.stringify(normalizedPerms), nowIso, existingMember.id)
+        .run();
+
+      return {
+        ok: true,
+        member: {
+          ...existingMember,
+          displayName: nextDisplay,
+          role: input.role,
+          permissions: normalizedPerms,
+          updatedAt: nowIso,
+        },
+      };
+    }
+
+    const cntRow = await bindings.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM nurdb_project_members
+         WHERE project_owner_sub = ? AND project_id = ?`
+      )
+      .bind(access.project.ownerSub, access.project.projectId)
+      .first<{ cnt: number }>();
+    if ((Number(cntRow?.cnt) || 0) >= 50) {
+      return {
+        ok: false,
+        error: 'Batas maksimum 50 anggota kolaborator per Project telah tercapai.',
+        status: 429,
+      };
+    }
+
+    const member: ProjectMemberRecord = {
+      id: `mbr_${randomTokenString(9)}`,
+      projectOwnerSub: access.project.ownerSub,
+      projectId: access.project.projectId,
+      memberEmail: emailCheck.normalized,
+      memberSub: null,
+      displayName: cleanDisplayName,
+      role: input.role,
+      permissions: normalizedPerms,
+      invitedBySub: actor.sub,
+      invitedByEmail: actor.email || '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    await bindings.db
+      .prepare(
+        `INSERT INTO nurdb_project_members (
+          id, project_owner_sub, project_id, member_email, member_sub, display_name,
+          role, permissions_json, invited_by_sub, invited_by_email, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        member.id,
+        member.projectOwnerSub,
+        member.projectId,
+        member.memberEmail,
+        member.displayName,
+        member.role,
+        JSON.stringify(member.permissions),
+        member.invitedBySub,
+        member.invitedByEmail,
+        member.createdAt,
+        member.updatedAt
+      )
+      .run();
+
+    return { ok: true, member };
+  }
+
+  // In-memory local fallback
+  const store = getMemoryStore();
+  const existing = Array.from(store.projectMembers.values()).find(
+    (m) =>
+      m.projectOwnerSub === access.project.ownerSub &&
+      m.projectId === access.project.projectId &&
+      m.memberEmail === emailCheck.normalized
+  );
+
+  if (existing) {
+    if (!canManageTargetRole(access.role, existing.role)) {
+      return {
+        ok: false,
+        error: `Peran "${access.role}" tidak dapat mengubah anggota dengan peran "${existing.role}".`,
+        status: 403,
+      };
+    }
+    existing.displayName = cleanDisplayName || existing.displayName;
+    existing.role = input.role;
+    existing.permissions = normalizedPerms;
+    existing.updatedAt = nowIso;
+    return { ok: true, member: existing };
+  }
+
+  const member: ProjectMemberRecord = {
+    id: `mbr_${randomTokenString(9)}`,
+    projectOwnerSub: access.project.ownerSub,
+    projectId: access.project.projectId,
+    memberEmail: emailCheck.normalized,
+    memberSub: null,
+    displayName: cleanDisplayName,
+    role: input.role,
+    permissions: normalizedPerms,
+    invitedBySub: actor.sub,
+    invitedByEmail: actor.email || '',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  store.projectMembers.set(member.id, member);
+  return { ok: true, member };
+}
+
+export async function updateProjectMemberById(
+  actorInput: ActorInput,
+  projectId: string,
+  memberId: string,
+  patch: {
+    role?: string;
+    permissions?: string[];
+    displayName?: string;
+    projectOwnerSub?: string | null;
+  }
+): Promise<{ ok: true; member: ProjectMemberRecord } | { ok: false; error: string; status: number }> {
+  const bindings = await getReadyBindings();
+  const access = await resolveProjectAccess(bindings, actorInput, projectId, patch.projectOwnerSub);
+  if (!access) {
+    return { ok: false, error: 'Project tidak ditemukan.', status: 404 };
+  }
+  if (!hasPerm(access, 'iam.manage')) {
+    return forbiddenPermission('iam.manage');
+  }
+
+  let existing: ProjectMemberRecord | null = null;
+  if (bindings.db) {
+    const row = await bindings.db
+      .prepare(
+        `SELECT * FROM nurdb_project_members
+         WHERE id = ? AND project_owner_sub = ? AND project_id = ? LIMIT 1`
+      )
+      .bind(memberId, access.project.ownerSub, access.project.projectId)
+      .first<ProjectMemberDbRow>();
+    if (row) existing = rowToProjectMember(row);
+  } else {
+    const candidate = getMemoryStore().projectMembers.get(memberId);
+    if (
+      candidate &&
+      candidate.projectOwnerSub === access.project.ownerSub &&
+      candidate.projectId === access.project.projectId
+    ) {
+      existing = candidate;
+    }
+  }
+
+  if (!existing) {
+    return { ok: false, error: 'Anggota tim tidak ditemukan.', status: 404 };
+  }
+
+  const nextRole: AssignableProjectRole =
+    patch.role !== undefined
+      ? isAssignableProjectRole(patch.role)
+        ? patch.role
+        : existing.role
+      : existing.role;
+
+  if (patch.role !== undefined && !isAssignableProjectRole(patch.role)) {
+    return { ok: false, error: 'Peran harus berupa superadmin, admin, atau users.', status: 400 };
+  }
+
+  if (!canManageTargetRole(access.role, existing.role) || !canManageTargetRole(access.role, nextRole)) {
+    return {
+      ok: false,
+      error: `Peran "${access.role}" tidak memiliki kewenangan mengubah anggota pada tingkat "${nextRole}".`,
+      status: 403,
+    };
+  }
+
+  const nextPermissions = normalizeProjectPermissions(
+    nextRole,
+    patch.permissions !== undefined ? patch.permissions : existing.permissions
+  );
+  const nextDisplay =
+    typeof patch.displayName === 'string'
+      ? patch.displayName.trim().slice(0, 64)
+      : existing.displayName;
+  const nowIso = new Date().toISOString();
+
+  const updated: ProjectMemberRecord = {
+    ...existing,
+    displayName: nextDisplay,
+    role: nextRole,
+    permissions: nextPermissions,
+    updatedAt: nowIso,
+  };
+
+  if (bindings.db) {
+    await bindings.db
+      .prepare(
+        `UPDATE nurdb_project_members
+         SET display_name = ?, role = ?, permissions_json = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(updated.displayName, updated.role, JSON.stringify(updated.permissions), nowIso, updated.id)
+      .run();
+  } else {
+    getMemoryStore().projectMembers.set(updated.id, updated);
+  }
+
+  return { ok: true, member: updated };
+}
+
+export async function removeProjectMemberById(
+  actorInput: ActorInput,
+  projectId: string,
+  memberId: string,
+  preferredOwnerSub?: string | null
+): Promise<{ ok: true } | { ok: false; error: string; status: number }> {
+  const bindings = await getReadyBindings();
+  const access = await resolveProjectAccess(bindings, actorInput, projectId, preferredOwnerSub);
+  if (!access) {
+    return { ok: false, error: 'Project tidak ditemukan.', status: 404 };
+  }
+  if (!hasPerm(access, 'iam.manage')) {
+    return forbiddenPermission('iam.manage');
+  }
+
+  let existing: ProjectMemberRecord | null = null;
+  if (bindings.db) {
+    const row = await bindings.db
+      .prepare(
+        `SELECT * FROM nurdb_project_members
+         WHERE id = ? AND project_owner_sub = ? AND project_id = ? LIMIT 1`
+      )
+      .bind(memberId, access.project.ownerSub, access.project.projectId)
+      .first<ProjectMemberDbRow>();
+    if (row) existing = rowToProjectMember(row);
+  } else {
+    const candidate = getMemoryStore().projectMembers.get(memberId);
+    if (
+      candidate &&
+      candidate.projectOwnerSub === access.project.ownerSub &&
+      candidate.projectId === access.project.projectId
+    ) {
+      existing = candidate;
+    }
+  }
+
+  if (!existing) {
+    return { ok: false, error: 'Anggota tim tidak ditemukan.', status: 404 };
+  }
+  if (!canManageTargetRole(access.role, existing.role)) {
+    return {
+      ok: false,
+      error: `Peran "${access.role}" tidak diizinkan mencabut akses peran "${existing.role}".`,
+      status: 403,
+    };
+  }
+
+  if (bindings.db) {
+    await bindings.db
+      .prepare(`DELETE FROM nurdb_project_members WHERE id = ?`)
+      .bind(memberId)
+      .run();
+  } else {
+    getMemoryStore().projectMembers.delete(memberId);
   }
 
   return { ok: true };
@@ -1102,120 +2096,103 @@ function purgeExpiredMemoryVaults(store: StoreState): void {
 }
 
 export async function listVaultSummaries(
-  ownerSub: string,
+  actorInput: ActorInput,
   projectId?: string
 ): Promise<VaultSummary[]> {
   const bindings = await getReadyBindings();
-  const account = await getAccountInternal(bindings, ownerSub);
-  if (account.status === 'not_activated') return [];
+  const projects = await listProjectsForOwner(actorInput);
+  const targetProjects = projectId
+    ? projects.filter((p) => p.projectId === projectId)
+    : projects;
 
-  let owned: VaultRecord[];
-  if (bindings.db) {
-    owned = await loadOwnedVaultsD1(bindings.db, ownerSub);
-  } else {
-    const store = getMemoryStore();
-    purgeExpiredMemoryVaults(store);
-    owned = Array.from(store.vaults.values()).filter((v) => v.ownerSub === ownerSub);
-  }
+  const results: VaultSummary[] = [];
 
-  const filtered = projectId ? owned.filter((v) => v.projectId === projectId) : owned;
+  for (const proj of targetProjects) {
+    const ownerAccount = await getAccountInternal(bindings, proj.ownerSub);
+    const accessMeta = {
+      role: proj.accessRole || 'owner',
+      permissions: proj.permissions || [...ALL_PROJECT_PERMISSIONS],
+    };
 
-  return filtered
-    .map((v) => {
-      const branchCount = owned.filter((other) => other.parentVaultId === v.id).length;
-      const rowCount = v.tables.reduce((acc, t) => acc + t.rows.length, 0);
-      const activeTokenCount = v.tokens.filter((t) => !t.revokedAt).length;
-      return {
-        id: v.id,
-        appsId: v.appsId,
-        projectId: v.projectId,
-        nurdbUuid: v.nurdbUuid,
-        name: v.name,
-        description: v.description,
-        mode: v.mode,
-        status: account.status === 'suspended' ? 'suspended' : v.status,
-        regionLabel: v.regionLabel,
-        parentVaultId: v.parentVaultId,
-        branchName: v.branchName,
-        cowForkMs: v.cowForkMs,
-        expiresAt: v.expiresAt,
-        createdAt: v.createdAt,
-        updatedAt: v.updatedAt,
-        tableCount: v.tables.length,
-        rowCount,
-        branchCount,
-        activeTokenCount,
-        metrics: v.metrics,
-      };
-    })
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-}
-
-async function getOwnedVaultInternal(
-  bindings: NurdbCloudflareBindings,
-  ownerSub: string,
-  vaultId: string
-): Promise<VaultRecord | null> {
-  let vault: VaultRecord | null = null;
-  if (bindings.db) {
-    const v = await loadVaultByIdD1(bindings.db, vaultId);
-    if (!v || v.ownerSub !== ownerSub) return null;
-    vault = v;
-  } else {
-    const store = getMemoryStore();
-    purgeExpiredMemoryVaults(store);
-    const v = store.vaults.get(vaultId);
-    if (!v || v.ownerSub !== ownerSub) return null;
-    vault = v;
-  }
-
-  // Bidirectional Durable Object reconciliation: if external traffic on `*.nurdb.tech`
-  // mutated `NurVaultDO` more recently than D1, pull fresh tables/metrics into D1.
-  if (bindings.vaultDo) {
-    const doState = await readVaultFromDurableObject(bindings.vaultDo, vault.id);
-    if (doState.status === 'ok') {
-      const doUpdated = Date.parse(doState.vault.updatedAt || '');
-      const d1Updated = Date.parse(vault.updatedAt || '');
-      if (Number.isFinite(doUpdated) && (!Number.isFinite(d1Updated) || doUpdated > d1Updated)) {
-        vault.tables = doState.vault.tables;
-        vault.relations = doState.vault.relations;
-        vault.flows = doState.vault.flows;
-        vault.metrics = doState.vault.metrics;
-        vault.updatedAt = doState.vault.updatedAt;
-        if (bindings.db) {
-          await saveVaultToD1(bindings.db, vault);
-        }
+    if (bindings.db) {
+      const rows = await loadVaultCatalogRowsForProjectD1(
+        bindings.db,
+        proj.ownerSub,
+        proj.projectId
+      );
+      for (const r of rows) {
+        const branchCount = rows.filter((o) => o.parent_vault_id === r.id).length;
+        results.push(catalogRowToSummary(r, ownerAccount.status, branchCount, accessMeta));
       }
-    } else if (doState.status === 'not_found' && vault.status !== 'expired') {
-      // Auto-hydrate uninitialized Durable Object from D1
-      await syncVaultToDurableObject(bindings.vaultDo, vault);
+    } else {
+      const store = getMemoryStore();
+      purgeExpiredMemoryVaults(store);
+      const projVaults = Array.from(store.vaults.values()).filter(
+        (v) => v.ownerSub === proj.ownerSub && v.projectId === proj.projectId
+      );
+      for (const v of projVaults) {
+        const branchCount = projVaults.filter((o) => o.parentVaultId === v.id).length;
+        const rowCount = v.tables.reduce((acc, t) => acc + t.rows.length, 0);
+        const activeTokenCount = v.tokens.filter((t) => !t.revokedAt).length;
+        results.push({
+          id: v.id,
+          appsId: v.appsId,
+          projectId: v.projectId,
+          nurdbUuid: v.nurdbUuid,
+          ownerSub: v.ownerSub,
+          name: v.name,
+          description: v.description,
+          mode: v.mode,
+          status: ownerAccount.status === 'suspended' ? 'suspended' : v.status,
+          regionLabel: v.regionLabel,
+          parentVaultId: v.parentVaultId,
+          branchName: v.branchName,
+          cowForkMs: v.cowForkMs,
+          expiresAt: v.expiresAt,
+          createdAt: v.createdAt,
+          updatedAt: v.updatedAt,
+          tableCount: v.tables.length,
+          rowCount,
+          branchCount,
+          activeTokenCount,
+          metrics: v.metrics,
+          accessRole: accessMeta.role,
+          permissions: accessMeta.permissions,
+        });
+      }
     }
   }
 
-  return vault;
+  return results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 export async function getOwnedVault(
-  ownerSub: string,
+  actorInput: ActorInput,
   vaultId: string
 ): Promise<VaultRecord | null> {
   const bindings = await getReadyBindings();
-  return getOwnedVaultInternal(bindings, ownerSub, vaultId);
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved) return null;
+  if (!hasPerm(resolved.access, 'data.read') && !hasPerm(resolved.access, 'project.read')) {
+    return null;
+  }
+  return resolved.vault;
 }
 
 export async function getVaultBranches(
-  ownerSub: string,
+  actorInput: ActorInput,
   parentVaultId: string
 ): Promise<VaultSummary[]> {
-  const all = await listVaultSummaries(ownerSub);
+  const all = await listVaultSummaries(actorInput);
   return all.filter((v) => v.parentVaultId === parentVaultId);
 }
 
 export async function createVaultRecord(
-  ownerSub: string,
+  actorInput: ActorInput,
   input: {
     appsId: string;
     projectId: string;
+    projectOwnerSub?: string | null;
     name: string;
     description?: string;
     mode: VaultMode;
@@ -1225,13 +2202,44 @@ export async function createVaultRecord(
   }
 ): Promise<{ ok: true; vault: VaultRecord } | { ok: false; error: string; status: number }> {
   const bindings = await getReadyBindings();
-  const activeCheck = await assertAccountActive(bindings, ownerSub);
+  const normalizedProjectId = input.projectId.trim().toLowerCase();
+
+  const access = await resolveProjectAccess(
+    bindings,
+    actorInput,
+    normalizedProjectId,
+    input.projectOwnerSub
+  );
+
+  if (!access) {
+    // Check if actor hasn't activated NurDB yet for clearer feedback
+    const actor = normalizeActor(actorInput);
+    const selfAcc = await getAccountInternal(bindings, actor.sub);
+    if (selfAcc.status === 'not_activated') {
+      return {
+        ok: false,
+        error: 'Aktifkan layanan NurDB terlebih dahulu sebelum membuat Project atau Database.',
+        status: 403,
+      };
+    }
+    return {
+      ok: false,
+      error: 'Project tidak ditemukan. Buat Project terlebih dahulu.',
+      status: 404,
+    };
+  }
+
+  if (!hasPerm(access, 'vault.create')) {
+    return forbiddenPermission('vault.create');
+  }
+
+  const activeCheck = await assertAccountActive(bindings, access.project.ownerSub);
   if (!activeCheck.ok) {
     return { ok: false, error: activeCheck.error, status: activeCheck.status };
   }
 
-  const normalizedProjectId = input.projectId.trim().toLowerCase();
-  let project: NurProject | null = null;
+  const ownerSub = access.project.ownerSub;
+  const project = access.project;
 
   if (bindings.db) {
     const cntRow = await bindings.db
@@ -1245,18 +2253,8 @@ export async function createVaultRecord(
         status: 429,
       };
     }
-
-    const projRow = await bindings.db
-      .prepare(
-        `SELECT owner_sub, project_id, name, description, nurdb_uuid, created_at, updated_at
-         FROM nurdb_projects WHERE owner_sub = ? AND project_id = ? LIMIT 1`
-      )
-      .bind(ownerSub, normalizedProjectId)
-      .first<ProjectDbRow>();
-    if (projRow) project = rowToProject(projRow);
   } else {
-    const store = getMemoryStore();
-    const ownedVaultCount = Array.from(store.vaults.values()).filter(
+    const ownedVaultCount = Array.from(getMemoryStore().vaults.values()).filter(
       (v) => v.ownerSub === ownerSub
     ).length;
     if (ownedVaultCount >= 50) {
@@ -1266,15 +2264,6 @@ export async function createVaultRecord(
         status: 429,
       };
     }
-    project = store.projects.get(projectKey(ownerSub, normalizedProjectId)) ?? null;
-  }
-
-  if (!project) {
-    return {
-      ok: false,
-      error: 'Project tidak ditemukan. Buat Project terlebih dahulu.',
-      status: 404,
-    };
   }
 
   const composite = composeVaultCompositeId({
@@ -1374,20 +2363,23 @@ export async function createVaultRecord(
 }
 
 export async function deleteVaultRecord(
-  ownerSub: string,
+  actorInput: ActorInput,
   vaultId: string
 ): Promise<{ ok: true } | { ok: false; error: string; status: number }> {
   const bindings = await getReadyBindings();
-  const activeCheck = await assertAccountActive(bindings, ownerSub);
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved) {
+    return { ok: false, error: 'Database tidak ditemukan.', status: 404 };
+  }
+  if (!hasPerm(resolved.access, 'vault.delete')) {
+    return forbiddenPermission('vault.delete');
+  }
+  const activeCheck = await assertAccountActive(bindings, resolved.vault.ownerSub);
   if (!activeCheck.ok) {
     return { ok: false, error: activeCheck.error, status: activeCheck.status };
   }
 
-  const existing = await getOwnedVaultInternal(bindings, ownerSub, vaultId);
-  if (!existing) {
-    return { ok: false, error: 'Database tidak ditemukan.', status: 404 };
-  }
-
+  const existing = resolved.vault;
   const nowIso = new Date().toISOString();
   if (bindings.db) {
     for (const tok of existing.tokens) {
@@ -1404,7 +2396,7 @@ export async function deleteVaultRecord(
     }
     await bindings.db
       .prepare(`DELETE FROM nurdb_vaults WHERE id = ? AND owner_sub = ?`)
-      .bind(vaultId, ownerSub)
+      .bind(vaultId, existing.ownerSub)
       .run();
   } else {
     const store = getMemoryStore();
@@ -1415,17 +2407,27 @@ export async function deleteVaultRecord(
   }
 
   await purgeVaultFromDurableObject(bindings.vaultDo, vaultId);
-  await deleteVaultSnapshotsFromR2(bindings.r2, ownerSub, vaultId);
+  await deleteVaultSnapshotsFromR2(bindings.r2, existing.ownerSub, vaultId);
   return { ok: true };
 }
 
 export async function createCowBranch(
-  ownerSub: string,
+  actorInput: ActorInput,
   parentVaultId: string,
   input: { branchSuffix: string; branchName: string; ttlHours?: number | null }
 ): Promise<{ ok: true; branch: VaultRecord } | { ok: false; error: string; status: number }> {
   const started = performance.now();
   const bindings = await getReadyBindings();
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, parentVaultId);
+  if (!resolved) {
+    return { ok: false, error: 'Database induk tidak ditemukan.', status: 404 };
+  }
+  if (!hasPerm(resolved.access, 'vault.create')) {
+    return forbiddenPermission('vault.create');
+  }
+
+  const parent = resolved.vault;
+  const ownerSub = parent.ownerSub;
   const activeCheck = await assertAccountActive(bindings, ownerSub);
   if (!activeCheck.ok) {
     return { ok: false, error: activeCheck.error, status: activeCheck.status };
@@ -1454,11 +2456,6 @@ export async function createCowBranch(
         status: 429,
       };
     }
-  }
-
-  const parent = await getOwnedVaultInternal(bindings, ownerSub, parentVaultId);
-  if (!parent) {
-    return { ok: false, error: 'Database induk tidak ditemukan.', status: 404 };
   }
 
   const suffixCheck = validateBranchSuffix(input.branchSuffix);
@@ -1549,19 +2546,22 @@ export async function createCowBranch(
 }
 
 export async function mintVaultApiToken(
-  ownerSub: string,
+  actorInput: ActorInput,
   vaultId: string,
   input: { label: string; role: TokenRole; expiresInDays?: number | null }
 ) {
   const bindings = await getReadyBindings();
-  const activeCheck = await assertAccountActive(bindings, ownerSub);
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved) return { ok: false as const, error: 'Database tidak ditemukan.', status: 404 };
+  if (!hasPerm(resolved.access, 'tokens.manage')) {
+    return forbiddenPermission('tokens.manage');
+  }
+  const activeCheck = await assertAccountActive(bindings, resolved.vault.ownerSub);
   if (!activeCheck.ok) {
     return { ok: false as const, error: activeCheck.error, status: activeCheck.status };
   }
 
-  const vault = await getOwnedVaultInternal(bindings, ownerSub, vaultId);
-  if (!vault) return { ok: false as const, error: 'Database tidak ditemukan.', status: 404 };
-
+  const vault = resolved.vault;
   const cleanLabel = input.label.trim().slice(0, 48);
   if (!cleanLabel) return { ok: false as const, error: 'Label kunci API wajib diisi.', status: 400 };
 
@@ -1599,13 +2599,15 @@ export async function mintVaultApiToken(
 }
 
 export async function revokeVaultApiToken(
-  ownerSub: string,
+  actorInput: ActorInput,
   vaultId: string,
   tokenId: string
 ): Promise<boolean> {
   const bindings = await getReadyBindings();
-  const vault = await getOwnedVaultInternal(bindings, ownerSub, vaultId);
-  if (!vault) return false;
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved || !hasPerm(resolved.access, 'tokens.manage')) return false;
+
+  const vault = resolved.vault;
   const target = vault.tokens.find((t) => t.id === tokenId);
   if (!target) return false;
 
@@ -1621,22 +2623,19 @@ export async function revokeVaultApiToken(
       )
       .bind(tokenId, vaultId, nowIso)
       .run();
-    await saveVaultToD1(bindings.db, vault);
   } else {
-    const store = getMemoryStore();
-    store.revokedTokenIds.add(tokenId);
-    store.vaults.set(vault.id, vault);
+    getMemoryStore().revokedTokenIds.add(tokenId);
   }
 
   if (bindings.kv) {
     await bindings.kv.put(`revoked:${tokenId}`, nowIso).catch(() => {});
   }
-  await syncVaultToDurableObject(bindings.vaultDo, vault);
+  await persistVaultMutation(bindings, vault);
   return true;
 }
 
 export async function mutateVaultTable(
-  ownerSub: string,
+  actorInput: ActorInput,
   vaultId: string,
   action:
     | { type: 'create_table'; name: string; description?: string; columns: TableColumn[] }
@@ -1652,14 +2651,25 @@ export async function mutateVaultTable(
       }
 ): Promise<{ ok: true; vault: VaultRecord } | { ok: false; error: string; status: number }> {
   const bindings = await getReadyBindings();
-  const activeCheck = await assertAccountActive(bindings, ownerSub);
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved) return { ok: false, error: 'Database tidak ditemukan.', status: 404 };
+
+  const requiredPerm: ProjectPermission =
+    action.type === 'create_table'
+      ? 'schema.manage'
+      : action.type === 'update_policy'
+      ? 'tokens.manage'
+      : 'data.write';
+  if (!hasPerm(resolved.access, requiredPerm)) {
+    return forbiddenPermission(requiredPerm);
+  }
+
+  const activeCheck = await assertAccountActive(bindings, resolved.vault.ownerSub);
   if (!activeCheck.ok) {
     return { ok: false, error: activeCheck.error, status: activeCheck.status };
   }
 
-  const vault = await getOwnedVaultInternal(bindings, ownerSub, vaultId);
-  if (!vault) return { ok: false, error: 'Database tidak ditemukan.', status: 404 };
-
+  const vault = resolved.vault;
   const nowIso = new Date().toISOString();
 
   if (action.type === 'create_table') {
@@ -1769,13 +2779,12 @@ export async function mutateVaultTable(
   }
 
   vault.updatedAt = nowIso;
-  vault.metrics.storageBytes = computeVaultStorageBytes(vault);
   await persistVaultMutation(bindings, vault);
   return { ok: true, vault };
 }
 
 export async function mutateVaultRelation(
-  ownerSub: string,
+  actorInput: ActorInput,
   vaultId: string,
   action:
     | {
@@ -1790,14 +2799,17 @@ export async function mutateVaultRelation(
     | { type: 'delete'; relationId: string }
 ): Promise<{ ok: true; vault: VaultRecord } | { ok: false; error: string; status: number }> {
   const bindings = await getReadyBindings();
-  const activeCheck = await assertAccountActive(bindings, ownerSub);
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved) return { ok: false, error: 'Database tidak ditemukan.', status: 404 };
+  if (!hasPerm(resolved.access, 'schema.manage')) {
+    return forbiddenPermission('schema.manage');
+  }
+  const activeCheck = await assertAccountActive(bindings, resolved.vault.ownerSub);
   if (!activeCheck.ok) {
     return { ok: false, error: activeCheck.error, status: activeCheck.status };
   }
 
-  const vault = await getOwnedVaultInternal(bindings, ownerSub, vaultId);
-  if (!vault) return { ok: false, error: 'Database tidak ditemukan.', status: 404 };
-
+  const vault = resolved.vault;
   if (action.type === 'add') {
     const src = vault.tables.find((t) => t.name === action.sourceTable);
     const tgt = vault.tables.find((t) => t.name === action.targetTable);
@@ -1823,13 +2835,12 @@ export async function mutateVaultRelation(
     vault.relations = vault.relations.filter((r) => r.id !== action.relationId);
   }
   vault.updatedAt = new Date().toISOString();
-  vault.metrics.storageBytes = computeVaultStorageBytes(vault);
   await persistVaultMutation(bindings, vault);
   return { ok: true, vault };
 }
 
 export async function mutateVaultFlow(
-  ownerSub: string,
+  actorInput: ActorInput,
   vaultId: string,
   action:
     | {
@@ -1845,14 +2856,17 @@ export async function mutateVaultFlow(
     | { type: 'delete'; flowId: string }
 ): Promise<{ ok: true; vault: VaultRecord } | { ok: false; error: string; status: number }> {
   const bindings = await getReadyBindings();
-  const activeCheck = await assertAccountActive(bindings, ownerSub);
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved) return { ok: false, error: 'Database tidak ditemukan.', status: 404 };
+  if (!hasPerm(resolved.access, 'schema.manage')) {
+    return forbiddenPermission('schema.manage');
+  }
+  const activeCheck = await assertAccountActive(bindings, resolved.vault.ownerSub);
   if (!activeCheck.ok) {
     return { ok: false, error: activeCheck.error, status: activeCheck.status };
   }
 
-  const vault = await getOwnedVaultInternal(bindings, ownerSub, vaultId);
-  if (!vault) return { ok: false, error: 'Database tidak ditemukan.', status: 404 };
-
+  const vault = resolved.vault;
   const nowIso = new Date().toISOString();
 
   if (action.type === 'create') {
@@ -1894,13 +2908,12 @@ export async function mutateVaultFlow(
   }
 
   vault.updatedAt = nowIso;
-  vault.metrics.storageBytes = computeVaultStorageBytes(vault);
   await persistVaultMutation(bindings, vault);
   return { ok: true, vault };
 }
 
 export async function updateVaultSettings(
-  ownerSub: string,
+  actorInput: ActorInput,
   vaultId: string,
   patch: {
     name?: string;
@@ -1910,14 +2923,17 @@ export async function updateVaultSettings(
   }
 ): Promise<{ ok: true; vault: VaultRecord } | { ok: false; error: string; status: number }> {
   const bindings = await getReadyBindings();
-  const activeCheck = await assertAccountActive(bindings, ownerSub);
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved) return { ok: false, error: 'Database tidak ditemukan.', status: 404 };
+  if (!hasPerm(resolved.access, 'vault.settings')) {
+    return forbiddenPermission('vault.settings');
+  }
+  const activeCheck = await assertAccountActive(bindings, resolved.vault.ownerSub);
   if (!activeCheck.ok) {
     return { ok: false, error: activeCheck.error, status: activeCheck.status };
   }
 
-  const vault = await getOwnedVaultInternal(bindings, ownerSub, vaultId);
-  if (!vault) return { ok: false, error: 'Database tidak ditemukan.', status: 404 };
-
+  const vault = resolved.vault;
   if (typeof patch.name === 'string' && patch.name.trim()) {
     vault.name = patch.name.trim().slice(0, 64);
   }
@@ -1938,13 +2954,17 @@ export async function updateVaultSettings(
 }
 
 export async function runConsoleQuery(
-  ownerSub: string,
+  actorInput: ActorInput,
   vaultId: string,
   sql: string,
   useDialect?: boolean
 ) {
   const bindings = await getReadyBindings();
-  const activeCheck = await assertAccountActive(bindings, ownerSub);
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved) {
+    return { ok: false as const, error: 'Database tidak ditemukan.', status: 404 };
+  }
+  const activeCheck = await assertAccountActive(bindings, resolved.vault.ownerSub);
   if (!activeCheck.ok) {
     return {
       ok: false as const,
@@ -1954,19 +2974,37 @@ export async function runConsoleQuery(
     };
   }
 
-  const vault = await getOwnedVaultInternal(bindings, ownerSub, vaultId);
-  if (!vault) {
-    return { ok: false as const, error: 'Database tidak ditemukan.', status: 404 };
+  if (!hasPerm(resolved.access, 'data.read')) {
+    return forbiddenPermission('data.read');
   }
-  const result = executeNurQuery(vault, sql, { role: 'secret', useDialect });
+
+  const vault = resolved.vault;
+  // Clone before dry-executing to inspect statement type & enforce granular RBAC before mutating
+  const candidateClone = structuredClone(vault);
+  const result = executeNurQuery(candidateClone, sql, { role: 'secret', useDialect });
   if (!result.ok) {
     return { ok: false as const, error: result.error, code: result.code, status: 400 };
   }
+
+  if (result.statementType === 'CREATE' && !hasPerm(resolved.access, 'schema.manage')) {
+    return forbiddenPermission('schema.manage');
+  }
+  if (
+    (result.statementType === 'INSERT' ||
+      result.statementType === 'UPDATE' ||
+      result.statementType === 'DELETE') &&
+    !hasPerm(resolved.access, 'data.write')
+  ) {
+    return forbiddenPermission('data.write');
+  }
+
+  // Commit authorized mutation
+  vault.tables = candidateClone.tables;
+  vault.flows = candidateClone.flows;
   vault.metrics.queriesRun += 1;
   if (result.mutated) {
     vault.metrics.rowsWritten += Math.max(1, result.affectedRows);
     vault.updatedAt = new Date().toISOString();
-    vault.metrics.storageBytes = computeVaultStorageBytes(vault);
   } else {
     vault.metrics.rowsRead += result.rows.length;
   }
@@ -2022,14 +3060,11 @@ export async function runPublicDataPlaneQuery(
     return { ok: false as const, error: 'Token API telah dicabut.', status: 401 };
   }
 
-  const vault = bindings.db
-    ? await loadVaultByIdD1(bindings.db, vaultId)
-    : getMemoryStore().vaults.get(vaultId) ?? null;
+  const vault = await loadAuthoritativeVault(bindings, vaultId);
   if (!vault) {
     return { ok: false as const, error: 'Database tidak ditemukan.', status: 404 };
   }
 
-  // Enforce Account Hold/Suspend: blocks all DB usage while keeping data completely safe
   const ownerAccount = await getAccountInternal(bindings, vault.ownerSub);
   if (ownerAccount.status === 'suspended' || vault.status === 'suspended') {
     return {
@@ -2068,7 +3103,6 @@ export async function runPublicDataPlaneQuery(
   if (result.mutated) {
     vault.metrics.rowsWritten += Math.max(1, result.affectedRows);
     vault.updatedAt = new Date().toISOString();
-    vault.metrics.storageBytes = computeVaultStorageBytes(vault);
   } else {
     vault.metrics.rowsRead += result.rows.length;
   }
@@ -2076,12 +3110,12 @@ export async function runPublicDataPlaneQuery(
   return { ok: true as const, result };
 }
 
-export async function exportNurVaultBundle(ownerSub: string, vaultId: string) {
+export async function exportNurVaultBundle(actorInput: ActorInput, vaultId: string) {
   const bindings = await getReadyBindings();
-  const vault = await getOwnedVaultInternal(bindings, ownerSub, vaultId);
-  if (!vault) return null;
-  const bundle = await packNurContainer(vault);
-  await saveVaultSnapshotToR2(bindings.r2, ownerSub, vaultId, JSON.stringify(bundle));
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved || !hasPerm(resolved.access, 'bundle.export')) return null;
+  const bundle = await packNurContainer(resolved.vault);
+  await saveVaultSnapshotToR2(bindings.r2, resolved.vault.ownerSub, vaultId, JSON.stringify(bundle));
   return bundle;
 }
 
@@ -2117,30 +3151,40 @@ export async function getReadOnlyUserSummaryForDashboard(ownerSub: string): Prom
   }
 
   let projectCount = 0;
-  let ownedVaults: VaultRecord[] = [];
+  let databaseCount = 0;
+  let totalRows = 0;
+  let storageBytes = 0;
+  const timestamps: string[] = [];
+  if (account.activatedAt) timestamps.push(account.activatedAt);
+  if (account.suspendedAt) timestamps.push(account.suspendedAt);
+
   if (bindings.db) {
     const pCnt = await bindings.db
       .prepare(`SELECT COUNT(*) AS cnt FROM nurdb_projects WHERE owner_sub = ?`)
       .bind(ownerSub)
       .first<{ cnt: number }>();
     projectCount = Number(pCnt?.cnt) || 0;
-    ownedVaults = await loadOwnedVaultsD1(bindings.db, ownerSub);
+    const vRows = await loadVaultCatalogRowsForProjectD1(bindings.db, ownerSub);
+    databaseCount = vRows.length;
+    for (const r of vRows) {
+      const sum = catalogRowToSummary(r, account.status, 0);
+      totalRows += sum.rowCount;
+      storageBytes += sum.metrics.storageBytes;
+      if (r.updated_at) timestamps.push(r.updated_at);
+    }
   } else {
     const store = getMemoryStore();
     projectCount = Array.from(store.projects.values()).filter((p) => p.ownerSub === ownerSub).length;
-    ownedVaults = Array.from(store.vaults.values()).filter((v) => v.ownerSub === ownerSub);
+    const ownedVaults = Array.from(store.vaults.values()).filter((v) => v.ownerSub === ownerSub);
+    databaseCount = ownedVaults.length;
+    totalRows = ownedVaults.reduce(
+      (acc, v) => acc + v.tables.reduce((tAcc, t) => tAcc + t.rows.length, 0),
+      0
+    );
+    storageBytes = ownedVaults.reduce((acc, v) => acc + v.metrics.storageBytes, 0);
+    for (const v of ownedVaults) timestamps.push(v.updatedAt);
   }
 
-  const totalRows = ownedVaults.reduce(
-    (acc, v) => acc + v.tables.reduce((tAcc, t) => tAcc + t.rows.length, 0),
-    0
-  );
-  const storageBytes = ownedVaults.reduce((acc, v) => acc + v.metrics.storageBytes, 0);
-  const timestamps = [
-    account.activatedAt,
-    account.suspendedAt,
-    ...ownedVaults.map((v) => v.updatedAt),
-  ].filter((t): t is string => Boolean(t));
   timestamps.sort((a, b) => b.localeCompare(a));
 
   return {
@@ -2151,23 +3195,30 @@ export async function getReadOnlyUserSummaryForDashboard(ownerSub: string): Prom
     status: account.status,
     nurdbUuid: account.nurdbUuid,
     projectCount,
-    databaseCount: ownedVaults.length,
+    databaseCount,
     totalRows,
     storageBytes,
     lastActivityAt: timestamps[0] ?? null,
   };
 }
 
-export async function importNurVaultBundle(ownerSub: string, vaultId: string, rawText: string) {
+export async function importNurVaultBundle(
+  actorInput: ActorInput,
+  vaultId: string,
+  rawText: string
+) {
   const bindings = await getReadyBindings();
-  const activeCheck = await assertAccountActive(bindings, ownerSub);
+  const resolved = await resolveVaultAccessInternal(bindings, actorInput, vaultId);
+  if (!resolved) return { ok: false as const, error: 'Database tidak ditemukan.', status: 404 };
+  if (!hasPerm(resolved.access, 'bundle.import')) {
+    return forbiddenPermission('bundle.import');
+  }
+  const activeCheck = await assertAccountActive(bindings, resolved.vault.ownerSub);
   if (!activeCheck.ok) {
     return { ok: false as const, error: activeCheck.error, status: activeCheck.status };
   }
 
-  const vault = await getOwnedVaultInternal(bindings, ownerSub, vaultId);
-  if (!vault) return { ok: false as const, error: 'Database tidak ditemukan.', status: 404 };
-
+  const vault = resolved.vault;
   const unpacked = await verifyAndUnpackNurContainer(rawText);
   if (!unpacked.ok) {
     return { ok: false as const, error: unpacked.error, status: 400 };
@@ -2178,7 +3229,6 @@ export async function importNurVaultBundle(ownerSub: string, vaultId: string, ra
   vault.dialectEnabled = Boolean(unpacked.bundle.payload.dialectEnabled);
   vault.dialectRules = unpacked.bundle.payload.dialectRules || DEFAULT_DIALECT_RULES;
   vault.updatedAt = new Date().toISOString();
-  vault.metrics.storageBytes = computeVaultStorageBytes(vault);
   await persistVaultMutation(bindings, vault);
   return { ok: true as const, vault };
 }
