@@ -1123,4 +1123,75 @@ test('NurVaultDO Cost & Security Guards: WebSocket Hibernation auto-response, co
   }
 });
 
+test('Blank/Clean template creates truly empty 0-table database while Starter template seeds 1 items table', async () => {
+  const db = createRealSqliteD1Adapter();
+  setTestCloudflareBindings({
+    db,
+    cfEnv: { NURDB_TOKEN_SIGNING_SECRET: 'blank-clean-test-secret-32chars-min' },
+  });
+
+  try {
+    const ownerSub = `vzu_blank_clean_${Date.now()}`;
+    const act = await activateNurAccount(ownerSub);
+    assert.equal(act.ok, true);
+
+    const proj = await createProjectRecord(ownerSub, {
+      projectId: 'bersih',
+      name: 'Project Bersih',
+    });
+    assert.equal(proj.ok, true);
+
+    // 1. Blank/Clean vault -> strictly 0 tables, 0 rows, 0 relations, 0 flows
+    const blankRes = await createVaultRecord(ownerSub, {
+      appsId: 'kosong',
+      projectId: 'bersih',
+      name: 'Database Bersih',
+      mode: 'permanent',
+      template: 'blank',
+    });
+    assert.equal(blankRes.ok, true);
+    if (!blankRes.ok) throw new Error('expected blank vault ok');
+    assert.equal(blankRes.vault.tables.length, 0);
+    assert.equal(blankRes.vault.relations.length, 0);
+    assert.equal(blankRes.vault.flows.length, 0);
+
+    // Reload from store & verify summary reports 0 tables, 0 rows
+    const summaries = await listVaultSummaries(ownerSub, 'bersih');
+    const blankSummary = summaries.find((s) => s.id === blankRes.vault.id);
+    assert.ok(blankSummary);
+    assert.equal(blankSummary.tableCount, 0);
+    assert.equal(blankSummary.rowCount, 0);
+
+    // Create first table on the blank database via console SQL & inspect
+    const createSqlRes = await runConsoleQuery(
+      ownerSub,
+      blankRes.vault.id,
+      'CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT);'
+    );
+    assert.equal(createSqlRes.ok, true);
+
+    const afterCreate = await getOwnedVault(ownerSub, blankRes.vault.id);
+    assert.ok(afterCreate);
+    assert.equal(afterCreate.tables.length, 1);
+    assert.equal(afterCreate.tables[0].name, 'notes');
+    assert.equal(afterCreate.tables[0].rows.length, 0);
+
+    // 2. Starter template -> explicitly seeds 1 items table with 1 starter row
+    const starterRes = await createVaultRecord(ownerSub, {
+      appsId: 'starter1',
+      projectId: 'bersih',
+      name: 'Database Starter',
+      mode: 'permanent',
+      template: 'starter',
+    });
+    assert.equal(starterRes.ok, true);
+    if (!starterRes.ok) throw new Error('expected starter vault ok');
+    assert.equal(starterRes.vault.tables.length, 1);
+    assert.equal(starterRes.vault.tables[0].name, 'items');
+    assert.equal(starterRes.vault.tables[0].rows.length, 1);
+  } finally {
+    setTestCloudflareBindings(null);
+  }
+});
+
 

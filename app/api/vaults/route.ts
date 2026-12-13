@@ -42,6 +42,7 @@ export async function POST(req: NextRequest) {
 
   const allowedTemplates: VaultTemplateId[] = [
     'blank',
+    'starter',
     'ecommerce',
     'game_leaderboard',
     'crm_forms',

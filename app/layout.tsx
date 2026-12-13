@@ -1,30 +1,76 @@
 import type { Metadata } from 'next';
 import './globals.css';
 import { AppProviders } from '@/components/AppProviders';
+import { SEO_OG_IMAGE_PATH, normalizeOrigin } from '@/lib/seo-llms';
+
+const SITE_ORIGIN = normalizeOrigin();
 
 export const metadata: Metadata = {
-  title: 'NurDB — Native Universal Rapid Databases · vz.gay',
+  metadataBase: new URL(SITE_ORIGIN),
+  title: {
+    default: 'NurDB — Multi-Model SQL & JSON Databases · vz.gay',
+    template: '%s · NurDB',
+  },
   description:
-    'Basis data multi-model (Dokumen JSON + Relasional) berkecepatan tinggi dalam satu kontainer portabel (.nur) dengan isolasi multi-vault, branching instan, dan TTL otomatis.',
+    'Basis data multi-model (SQL Relasional + JSON) dalam kontainer portabel .nur dengan isolasi 10 GB/vault, cabang CoW <50ms, dan REST API v1.',
+  applicationName: 'NurDB',
+  keywords: [
+    'NurDB',
+    'multi-model database',
+    'SQL JSON database',
+    'Copy-on-Write branching',
+    'portable .nur container',
+    'REST API database',
+    'vz.gay',
+  ],
+  authors: [{ name: 'vz.gay', url: 'https://vz.gay' }],
+  creator: 'vz.gay',
+  publisher: 'PT Galeri Langkah Bahagia Yuwana',
   icons: {
     icon: '/favicon.svg',
   },
+  robots: {
+    index: true,
+    follow: true,
+    googleBot: {
+      index: true,
+      follow: true,
+      'max-image-preview': 'large',
+      'max-snippet': -1,
+      'max-video-preview': -1,
+    },
+  },
   openGraph: {
-    title: 'NurDB — Native Universal Rapid Databases · vz.gay',
+    siteName: 'NurDB',
+    title: 'NurDB — Multi-Model SQL & JSON Databases · vz.gay',
     description:
-      'Basis data multi-model (Dokumen JSON + Relasional) berkecepatan tinggi dalam satu kontainer portabel (.nur) untuk aplikasi modern di ekosistem vz.gay.',
+      'Satukan tabel relasional SQL dan dokumen JSON dalam satu kontainer portabel .nur dengan cabang instan <50ms, Auto-Expire TTL, dan IAM tim.',
+    url: SITE_ORIGIN,
+    locale: 'id_ID',
+    alternateLocale: ['en_US'],
     type: 'website',
+    images: [
+      {
+        url: SEO_OG_IMAGE_PATH,
+        width: 1280,
+        height: 720,
+        alt: 'NurDB — Native Universal Rapid Databases',
+      },
+    ],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'NurDB — Native Universal Rapid Databases · vz.gay',
+    title: 'NurDB — Multi-Model SQL & JSON Databases · vz.gay',
     description:
-      'Basis data multi-model (Dokumen JSON + Relasional) berkecepatan tinggi dalam kontainer portabel (.nur).',
+      'Multi-model SQL & JSON database vaults (.nur) with sub-50ms CoW branching, Auto-Expire TTL, and standard REST API v1.',
+    images: [SEO_OG_IMAGE_PATH],
   },
   alternates: {
+    canonical: '/',
     types: {
       'application/rss+xml': '/changelog/rss.xml',
       'application/feed+json': '/changelog.json',
+      'text/markdown': '/llms.txt',
     },
   },
 };

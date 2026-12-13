@@ -97,8 +97,8 @@ export function ConsoleDashboard() {
   const [newAppMode, setNewAppMode] = useState<VaultMode>('permanent');
   const [newAppTtlHours, setNewAppTtlHours] = useState<number>(6);
   const [newAppTemplate, setNewAppTemplate] = useState<
-    'blank' | 'ecommerce' | 'game_leaderboard' | 'crm_forms'
-  >('ecommerce');
+    'blank' | 'starter' | 'ecommerce' | 'game_leaderboard' | 'crm_forms'
+  >('blank');
   const [creatingApp, setCreatingApp] = useState(false);
   const [createAppError, setCreateAppError] = useState<string | null>(null);
 
@@ -1509,17 +1509,25 @@ export function ConsoleDashboard() {
                     value={newAppTemplate}
                     onChange={(e) =>
                       setNewAppTemplate(
-                        e.target.value as 'blank' | 'ecommerce' | 'game_leaderboard' | 'crm_forms'
+                        e.target.value as
+                          | 'blank'
+                          | 'starter'
+                          | 'ecommerce'
+                          | 'game_leaderboard'
+                          | 'crm_forms'
                       )
                     }
                     className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 outline-none focus:border-[#2563EB] dark:border-[#2A303E] dark:bg-[#0E1117] dark:text-white"
                   >
+                    <option value="blank">
+                      {lang === 'id' ? 'Kosong / Clean (0 Tabel)' : 'Blank / Clean (0 Tables)'}
+                    </option>
+                    <option value="starter">
+                      {lang === 'id' ? 'Starter (1 Tabel items)' : 'Starter (1 items Table)'}
+                    </option>
                     <option value="ecommerce">E-Commerce (Products + Orders)</option>
                     <option value="game_leaderboard">Arcade Leaderboard (Players + Scores)</option>
                     <option value="crm_forms">CRM &amp; Contacts</option>
-                    <option value="blank">
-                      {lang === 'id' ? 'Tabel Kosong (Items)' : 'Blank Starter (Items)'}
-                    </option>
                   </select>
                 </div>
 
@@ -1543,6 +1551,14 @@ export function ConsoleDashboard() {
                   </select>
                 </div>
               </div>
+
+              {newAppTemplate === 'blank' && (
+                <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-600 dark:border-[#232732] dark:bg-[#0E1117] dark:text-[#9CA3AF]">
+                  {lang === 'id'
+                    ? 'Database dibuat 100% bersih (0 tabel, 0 baris, tanpa data contoh). Anda bisa membuat tabel pertama kapan saja lewat tab Grids, SQL CREATE TABLE di Lenses, atau impor .nur.'
+                    : 'Database starts 100% clean (0 tables, 0 rows, no sample records). Create your first table anytime from Grids, SQL CREATE TABLE in Lenses, or .nur import.'}
+                </p>
+              )}
 
               {newAppMode === 'ephemeral' && (
                 <div>

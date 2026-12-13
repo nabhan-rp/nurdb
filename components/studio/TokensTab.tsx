@@ -303,31 +303,39 @@ export function TokensTab({ vault, onVaultUpdated }: TokensTabProps) {
           {lang === 'id' ? 'Kebijakan Akses Token Publik (nur_pub_)' : 'Publishable Key Table Policies'}
         </h3>
         <div className="mt-3 divide-y divide-slate-200/80 dark:divide-[#1E222D]">
-          {vault.tables.map((t) => (
-            <div key={t.name} className="flex flex-wrap items-center justify-between gap-3 py-3">
-              <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
-                {t.name}
-              </div>
-              <div className="flex items-center gap-4 text-xs">
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={t.policy.publicRead}
-                    onChange={() => void togglePolicy(t.name, 'publicRead', t.policy)}
-                  />
-                  <span>publicRead</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={t.policy.publicWrite}
-                    onChange={() => void togglePolicy(t.name, 'publicWrite', t.policy)}
-                  />
-                  <span>publicWrite</span>
-                </label>
-              </div>
+          {vault.tables.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-500 dark:border-[#2A303E] dark:text-[#9CA3AF]">
+              {lang === 'id'
+                ? 'Belum ada tabel. Buat tabel terlebih dahulu untuk mengatur kebijakan publicRead / publicWrite.'
+                : 'No tables yet. Create a table first to configure publicRead / publicWrite policies.'}
             </div>
-          ))}
+          ) : (
+            vault.tables.map((t) => (
+              <div key={t.name} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                  {t.name}
+                </div>
+                <div className="flex items-center gap-4 text-xs">
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={t.policy.publicRead}
+                      onChange={() => void togglePolicy(t.name, 'publicRead', t.policy)}
+                    />
+                    <span>publicRead</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={t.policy.publicWrite}
+                      onChange={() => void togglePolicy(t.name, 'publicWrite', t.policy)}
+                    />
+                    <span>publicWrite</span>
+                  </label>
+                </div>
+              </div>
+            ))
+          )}
         </div>
       </div>
     </div>

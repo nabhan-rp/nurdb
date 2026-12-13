@@ -20,8 +20,13 @@ export function FlowsTab({ vault, onVaultUpdated }: FlowsTabProps) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const effectiveTableName = vault.tables.some((t) => t.name === tableName)
+    ? tableName
+    : vault.tables[0]?.name || '';
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!effectiveTableName) return;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -35,7 +40,7 @@ export function FlowsTab({ vault, onVaultUpdated }: FlowsTabProps) {
         body: JSON.stringify({
           type: 'create',
           name,
-          tableName,
+          tableName: effectiveTableName,
           event,
           actionType,
           webhookUrl: actionType === 'webhook' ? webhookUrl : undefined,
@@ -207,15 +212,22 @@ export function FlowsTab({ vault, onVaultUpdated }: FlowsTabProps) {
               {lang === 'id' ? 'Tabel Target' : 'Target Table'}
             </label>
             <select
-              value={tableName}
+              value={effectiveTableName}
+              disabled={vault.tables.length === 0}
               onChange={(e) => setTableName(e.target.value)}
-              className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-[#2A303E] dark:bg-[#0E1117]"
+              className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs disabled:opacity-60 dark:border-[#2A303E] dark:bg-[#0E1117]"
             >
-              {vault.tables.map((t) => (
-                <option key={t.name} value={t.name}>
-                  {t.name}
+              {vault.tables.length === 0 ? (
+                <option value="">
+                  {lang === 'id' ? 'Belum ada tabel' : 'No tables yet'}
                 </option>
-              ))}
+              ) : (
+                vault.tables.map((t) => (
+                  <option key={t.name} value={t.name}>
+                    {t.name}
+                  </option>
+                ))
+              )}
             </select>
           </div>
 
@@ -266,10 +278,19 @@ export function FlowsTab({ vault, onVaultUpdated }: FlowsTabProps) {
           </div>
         )}
 
-        <div className="mt-4 flex justify-end">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+          {vault.tables.length === 0 ? (
+            <span className="text-xs text-slate-500 dark:text-[#9CA3AF]">
+              {lang === 'id'
+                ? 'Buat tabel terlebih dahulu di Grids atau Lenses sebelum menambahkan pemicu.'
+                : 'Create a table in Grids or Lenses first before adding a trigger.'}
+            </span>
+          ) : (
+            <span />
+          )}
           <button
             type="submit"
-            disabled={busy}
+            disabled={busy || vault.tables.length === 0}
             className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
           >
             <Plus className="h-3.5 w-3.5" />

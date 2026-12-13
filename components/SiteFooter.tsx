@@ -95,6 +95,9 @@ export function SiteFooter() {
           <a href="/changelog/rss.xml" className="hover:text-slate-950 dark:hover:text-white">
             {t.footer.rssLink}
           </a>
+          <a href="/llms.txt" className="font-mono hover:text-slate-950 dark:hover:text-white">
+            llms.txt
+          </a>
           <a
             href="https://vz.gay/legal/terms"
             rel="noopener noreferrer"

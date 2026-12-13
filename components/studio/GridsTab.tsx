@@ -158,53 +158,53 @@ export function GridsTab({ vault, onVaultUpdated }: GridsTabProps) {
   return (
     <div className="space-y-4">
       {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {vault.tables.map((t) => {
-            const active = activeTable?.name === t.name;
-            return (
-              <button
-                key={t.name}
-                type="button"
-                onClick={() => setSelectedTableName(t.name)}
-                className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition-colors ${
-                  active
-                    ? 'border-[#2563EB] bg-[#2563EB] text-white'
-                    : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 dark:border-[#232732] dark:bg-[#13161C] dark:text-slate-200 dark:hover:border-[#333B4D]'
-                }`}
-              >
-                <Table2 className="h-3.5 w-3.5" />
-                <span>{t.name}</span>
-                <span className="opacity-75 tabular-nums">({t.rows.length})</span>
-              </button>
-            );
-          })}
+      {activeTable && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {vault.tables.map((t) => {
+              const active = activeTable?.name === t.name;
+              return (
+                <button
+                  key={t.name}
+                  type="button"
+                  onClick={() => setSelectedTableName(t.name)}
+                  className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition-colors ${
+                    active
+                      ? 'border-[#2563EB] bg-[#2563EB] text-white'
+                      : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 dark:border-[#232732] dark:bg-[#13161C] dark:text-slate-200 dark:hover:border-[#333B4D]'
+                  }`}
+                >
+                  <Table2 className="h-3.5 w-3.5" />
+                  <span>{t.name}</span>
+                  <span className="opacity-75 tabular-nums">({t.rows.length})</span>
+                </button>
+              );
+            })}
 
-          <button
-            type="button"
-            onClick={() => {
-              setErrorMsg(null);
-              setCreateTableOpen(true);
-            }}
-            className="inline-flex items-center gap-1 rounded-lg border border-dashed border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:border-[#2563EB] hover:text-[#2563EB] dark:border-[#2A303E] dark:text-[#9CA3AF] dark:hover:border-[#3B82F6] dark:hover:text-[#60A5FA]"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>{lang === 'id' ? 'Tabel Baru' : 'New Table'}</span>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={lang === 'id' ? 'Saring baris...' : 'Filter rows...'}
-              className="h-9 w-48 rounded-lg border border-slate-200 bg-white pr-3 pl-8 text-xs text-slate-900 outline-none focus:border-[#2563EB] dark:border-[#232732] dark:bg-[#13161C] dark:text-white"
-            />
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMsg(null);
+                setCreateTableOpen(true);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-dashed border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:border-[#2563EB] hover:text-[#2563EB] dark:border-[#2A303E] dark:text-[#9CA3AF] dark:hover:border-[#3B82F6] dark:hover:text-[#60A5FA]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{lang === 'id' ? 'Tabel Baru' : 'New Table'}</span>
+            </button>
           </div>
-          {activeTable && (
+
+          <div className="flex items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={lang === 'id' ? 'Saring baris...' : 'Filter rows...'}
+                className="h-9 w-48 rounded-lg border border-slate-200 bg-white pr-3 pl-8 text-xs text-slate-900 outline-none focus:border-[#2563EB] dark:border-[#232732] dark:bg-[#13161C] dark:text-white"
+              />
+            </div>
             <button
               type="button"
               onClick={openAddRow}
@@ -213,13 +213,43 @@ export function GridsTab({ vault, onVaultUpdated }: GridsTabProps) {
               <Plus className="h-3.5 w-3.5" />
               <span>{lang === 'id' ? 'Tambah Baris' : 'Add Row'}</span>
             </button>
-          )}
+          </div>
         </div>
-      </div>
+      )}
 
       {errorMsg && (
         <div className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
           {errorMsg}
+        </div>
+      )}
+
+      {/* Empty State for Blank / Clean Vault */}
+      {!activeTable && (
+        <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center dark:border-[#2A303E] dark:bg-[#13161C]">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-[#2563EB] dark:border-[#232732] dark:bg-[#0E1117] dark:text-[#60A5FA]">
+            <Table2 className="h-5 w-5" />
+          </div>
+          <h3 className="mt-4 font-display text-base font-bold text-slate-950 dark:text-white">
+            {lang === 'id' ? 'Database Ini Masih Kosong (0 Tabel)' : 'This Database Is Clean (0 Tables)'}
+          </h3>
+          <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-slate-500 dark:text-[#9CA3AF]">
+            {lang === 'id'
+              ? 'Belum ada tabel atau data contoh di dalam vault ini. Buat tabel pertama Anda di sini, jalankan CREATE TABLE di tab Lenses, atau impor berkas .nur.'
+              : 'There are no tables or sample rows in this vault yet. Create your first table here, run CREATE TABLE in Lenses, or import a .nur bundle.'}
+          </p>
+          <div className="mt-5 flex justify-center">
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMsg(null);
+                setCreateTableOpen(true);
+              }}
+              className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
+            >
+              <Plus className="h-4 w-4" />
+              <span>{lang === 'id' ? 'Buat Tabel Pertama' : 'Create First Table'}</span>
+            </button>
+          </div>
         </div>
       )}
 

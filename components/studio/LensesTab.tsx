@@ -12,8 +12,13 @@ interface LensesTabProps {
 
 export function LensesTab({ vault, onVaultUpdated }: LensesTabProps) {
   const { lang } = useApp();
-  const firstTable = vault.tables[0]?.name || 'items';
-  const [sql, setSql] = useState(`SELECT * FROM ${firstTable} LIMIT 10;`);
+  const hasTables = vault.tables.length > 0;
+  const firstTable = vault.tables[0]?.name || 'users';
+  const [sql, setSql] = useState(
+    hasTables
+      ? `SELECT * FROM ${firstTable} LIMIT 10;`
+      : `CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, metadata JSON);`
+  );
   const [useDialect, setUseDialect] = useState<boolean>(vault.dialectEnabled);
   const [viewMode, setViewMode] = useState<'table' | 'json'>('table');
   const [running, setRunning] = useState(false);
@@ -76,32 +81,45 @@ export function LensesTab({ vault, onVaultUpdated }: LensesTabProps) {
 
   const jsonCol = vault.tables[0]?.columns.find((c) => c.type === 'JSON')?.name;
 
-  const presets = [
-    {
-      label: `SELECT * ${firstTable}`,
-      sql: `SELECT * FROM ${firstTable} LIMIT 10;`,
-      dialect: false,
-    },
-    ...(jsonCol
-      ? [
-          {
-            label: 'JSON Path Extract',
-            sql: `SELECT id, json_extract(${jsonCol}, '$.origin') AS json_val FROM ${firstTable} LIMIT 10;`,
-            dialect: false,
-          },
-        ]
-      : []),
-    {
-      label: 'Dialek Kustom (ID)',
-      sql: `AMBIL * DARI ${firstTable} BATAS 5;`,
-      dialect: true,
-    },
-    {
-      label: 'SHOW TABLES',
-      sql: 'SHOW TABLES;',
-      dialect: false,
-    },
-  ];
+  const presets = hasTables
+    ? [
+        {
+          label: `SELECT * ${firstTable}`,
+          sql: `SELECT * FROM ${firstTable} LIMIT 10;`,
+          dialect: false,
+        },
+        ...(jsonCol
+          ? [
+              {
+                label: 'JSON Path Extract',
+                sql: `SELECT id, json_extract(${jsonCol}, '$.origin') AS json_val FROM ${firstTable} LIMIT 10;`,
+                dialect: false,
+              },
+            ]
+          : []),
+        {
+          label: 'Dialek Kustom (ID)',
+          sql: `AMBIL * DARI ${firstTable} BATAS 5;`,
+          dialect: true,
+        },
+        {
+          label: 'SHOW TABLES',
+          sql: 'SHOW TABLES;',
+          dialect: false,
+        },
+      ]
+    : [
+        {
+          label: 'CREATE TABLE users',
+          sql: 'CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, metadata JSON);',
+          dialect: false,
+        },
+        {
+          label: 'SHOW TABLES',
+          sql: 'SHOW TABLES;',
+          dialect: false,
+        },
+      ];
 
   return (
     <div className="space-y-4">

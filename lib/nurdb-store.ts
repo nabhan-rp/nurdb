@@ -70,7 +70,12 @@ import {
 } from './nurdb-d1';
 import { getTokenSigningSecret } from './server-auth';
 
-export type VaultTemplateId = 'blank' | 'ecommerce' | 'game_leaderboard' | 'crm_forms';
+export type VaultTemplateId =
+  | 'blank'
+  | 'starter'
+  | 'ecommerce'
+  | 'game_leaderboard'
+  | 'crm_forms';
 
 export interface ActorIdentity {
   sub: string;
@@ -791,24 +796,32 @@ function buildTemplatePayload(
     };
   }
 
+  if (template === 'starter') {
+    return {
+      tables: [
+        {
+          name: 'items',
+          description: 'Tabel awal siap pakai (Relasional + JSON)',
+          columns: [
+            { name: 'id', type: 'TEXT', primaryKey: true, nullable: false },
+            { name: 'title', type: 'TEXT', nullable: false },
+            { name: 'payload', type: 'JSON', nullable: true },
+          ],
+          rows: [
+            { id: 'itm_01', title: 'Entri Pertama', payload: { ready: true, tags: ['starter'] } },
+          ],
+          policy: { publicRead: false, publicWrite: false, maxRowsPerQuery: 100 },
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+      relations: [],
+      flows: [],
+    };
+  }
+
   return {
-    tables: [
-      {
-        name: 'items',
-        description: 'Tabel awal siap pakai (Relasional + JSON)',
-        columns: [
-          { name: 'id', type: 'TEXT', primaryKey: true, nullable: false },
-          { name: 'title', type: 'TEXT', nullable: false },
-          { name: 'payload', type: 'JSON', nullable: true },
-        ],
-        rows: [
-          { id: 'itm_01', title: 'Entri Pertama', payload: { ready: true, tags: ['starter'] } },
-        ],
-        policy: { publicRead: false, publicWrite: false, maxRowsPerQuery: 100 },
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      },
-    ],
+    tables: [],
     relations: [],
     flows: [],
   };

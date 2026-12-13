@@ -71,21 +71,23 @@ export function PortalsTab({ vault, onVaultUpdated }: StudioProps) {
                 : 'Every submission validates column types and triggers active ON_INSERT flows.'}
             </p>
           </div>
-          <select
-            value={activeTable?.name || ''}
-            onChange={(e) => {
-              setTableName(e.target.value);
-              setValues({});
-              setStatusMsg(null);
-            }}
-            className="h-9 rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-[#2A303E] dark:bg-[#0E1117]"
-          >
-            {vault.tables.map((t) => (
-              <option key={t.name} value={t.name}>
-                {t.name}
-              </option>
-            ))}
-          </select>
+          {vault.tables.length > 0 && (
+            <select
+              value={activeTable?.name || ''}
+              onChange={(e) => {
+                setTableName(e.target.value);
+                setValues({});
+                setStatusMsg(null);
+              }}
+              className="h-9 rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-[#2A303E] dark:bg-[#0E1117]"
+            >
+              {vault.tables.map((t) => (
+                <option key={t.name} value={t.name}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         {statusMsg && (
@@ -97,6 +99,14 @@ export function PortalsTab({ vault, onVaultUpdated }: StudioProps) {
         {errorMsg && (
           <div className="mt-4 rounded-lg border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
             {errorMsg}
+          </div>
+        )}
+
+        {!activeTable && (
+          <div className="mt-4 rounded-lg border border-dashed border-slate-300 p-6 text-center text-xs text-slate-500 dark:border-[#2A303E] dark:text-[#9CA3AF]">
+            {lang === 'id'
+              ? 'Belum ada tabel di database ini. Buat tabel terlebih dahulu di tab Grids atau Lenses untuk menghasilkan formulir input otomatis.'
+              : 'No tables in this database yet. Create a table in Grids or Lenses first to generate a schema-driven form.'}
           </div>
         )}
 
@@ -225,27 +235,35 @@ export function CanvasTab({ vault }: { vault: VaultRecord }) {
         </p>
 
         <div className="mt-5 space-y-4">
-          {tableStats.map((st) => (
-            <div key={st.name} className="space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                  {st.name}
-                </span>
-                <span className="font-mono text-slate-500 tabular-nums dark:text-[#9CA3AF]">
-                  {st.rows} rows ({st.pct}%) · {formatBytes(st.bytes)}
-                  {st.numericCol && st.sumVal !== null
-                    ? ` · SUM(${st.numericCol}) = ${st.sumVal.toLocaleString('id-ID')}`
-                    : ''}
-                </span>
-              </div>
-              <div className="h-2.5 overflow-hidden rounded-full bg-slate-200 dark:bg-[#1E222D]">
-                <div
-                  className="h-full rounded-full bg-[#2563EB] transition-all"
-                  style={{ width: `${Math.max(4, st.pct)}%` }}
-                />
-              </div>
+          {tableStats.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-slate-300 p-6 text-center text-xs text-slate-500 dark:border-[#2A303E] dark:text-[#9CA3AF]">
+              {lang === 'id'
+                ? 'Belum ada tabel untuk divisualisasikan. Buat tabel pertama di tab Grids atau Lenses untuk melihat distribusi baris.'
+                : 'No tables to visualize yet. Create your first table in Grids or Lenses to inspect row distribution.'}
             </div>
-          ))}
+          ) : (
+            tableStats.map((st) => (
+              <div key={st.name} className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                    {st.name}
+                  </span>
+                  <span className="font-mono text-slate-500 tabular-nums dark:text-[#9CA3AF]">
+                    {st.rows} rows ({st.pct}%) · {formatBytes(st.bytes)}
+                    {st.numericCol && st.sumVal !== null
+                      ? ` · SUM(${st.numericCol}) = ${st.sumVal.toLocaleString('id-ID')}`
+                      : ''}
+                  </span>
+                </div>
+                <div className="h-2.5 overflow-hidden rounded-full bg-slate-200 dark:bg-[#1E222D]">
+                  <div
+                    className="h-full rounded-full bg-[#2563EB] transition-all"
+                    style={{ width: `${Math.max(4, st.pct)}%` }}
+                  />
+                </div>
+              </div>
+            ))
+          )}
         </div>
       </div>
 

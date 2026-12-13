@@ -101,50 +101,58 @@ export function SynapseTab({ vault, onVaultUpdated }: SynapseTabProps) {
         </div>
 
         {/* Table Entity Cards */}
-        <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {vault.tables.map((table) => (
-            <div
-              key={table.name}
-              className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-[#232732] dark:bg-[#0E1117]"
-            >
-              <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-[#232732]">
-                <span className="font-mono text-sm font-bold text-slate-950 dark:text-white">
-                  {table.name}
-                </span>
-                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                  {table.rows.length} rows
-                </span>
+        {vault.tables.length === 0 ? (
+          <div className="mt-5 rounded-lg border border-dashed border-slate-300 p-6 text-center text-xs text-slate-500 dark:border-[#2A303E] dark:text-[#9CA3AF]">
+            {lang === 'id'
+              ? 'Belum ada tabel di dalam database ini. Buat tabel di Grids atau Lenses untuk memetakan skema dan relasi Synapse.'
+              : 'No tables in this database yet. Create tables in Grids or Lenses to visualize schema and Synapse relations.'}
+          </div>
+        ) : (
+          <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {vault.tables.map((table) => (
+              <div
+                key={table.name}
+                className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-[#232732] dark:bg-[#0E1117]"
+              >
+                <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-[#232732]">
+                  <span className="font-mono text-sm font-bold text-slate-950 dark:text-white">
+                    {table.name}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                    {table.rows.length} rows
+                  </span>
+                </div>
+                <ul className="mt-2.5 space-y-1.5 font-mono text-xs">
+                  {table.columns.map((col) => {
+                    const isFk = vault.relations.some(
+                      (r) => r.sourceTable === table.name && r.sourceColumn === col.name
+                    );
+                    return (
+                      <li key={col.name} className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-slate-800 dark:text-slate-200">
+                          {col.primaryKey && (
+                            <span className="rounded bg-[#2563EB]/15 px-1 text-[10px] font-bold text-[#2563EB] dark:text-[#60A5FA]">
+                              PK
+                            </span>
+                          )}
+                          {isFk && (
+                            <span className="rounded bg-amber-500/15 px-1 text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                              FK
+                            </span>
+                          )}
+                          <span>{col.name}</span>
+                        </span>
+                        <span className="text-[11px] text-slate-400 dark:text-[#6B7280]">
+                          {col.type}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
               </div>
-              <ul className="mt-2.5 space-y-1.5 font-mono text-xs">
-                {table.columns.map((col) => {
-                  const isFk = vault.relations.some(
-                    (r) => r.sourceTable === table.name && r.sourceColumn === col.name
-                  );
-                  return (
-                    <li key={col.name} className="flex items-center justify-between gap-2">
-                      <span className="flex items-center gap-1.5 text-slate-800 dark:text-slate-200">
-                        {col.primaryKey && (
-                          <span className="rounded bg-[#2563EB]/15 px-1 text-[10px] font-bold text-[#2563EB] dark:text-[#60A5FA]">
-                            PK
-                          </span>
-                        )}
-                        {isFk && (
-                          <span className="rounded bg-amber-500/15 px-1 text-[10px] font-bold text-amber-600 dark:text-amber-400">
-                            FK
-                          </span>
-                        )}
-                        <span>{col.name}</span>
-                      </span>
-                      <span className="text-[11px] text-slate-400 dark:text-[#6B7280]">
-                        {col.type}
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
 
         {/* Active Relations List */}
         <div className="mt-6 space-y-2">

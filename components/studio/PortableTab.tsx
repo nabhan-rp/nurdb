@@ -13,6 +13,9 @@ interface PortableTabProps {
 export function PortableTab({ vault, onVaultUpdated }: PortableTabProps) {
   const { lang } = useApp();
   const [csvTable, setCsvTable] = useState(vault.tables[0]?.name || '');
+  const effectiveCsvTable = vault.tables.some((t) => t.name === csvTable)
+    ? csvTable
+    : vault.tables[0]?.name || '';
   const [importText, setImportText] = useState('');
   const [importing, setImporting] = useState(false);
   const [importStatus, setImportStatus] = useState<string | null>(null);
@@ -136,25 +139,33 @@ export function PortableTab({ vault, onVaultUpdated }: PortableTabProps) {
             <div className="font-mono text-sm font-bold text-slate-900 dark:text-white">
               CSV Export
             </div>
-            <select
-              value={csvTable}
-              onChange={(e) => setCsvTable(e.target.value)}
-              className="mt-1.5 h-8 rounded border border-slate-300 bg-white px-2 font-mono text-[11px] dark:border-[#2A303E] dark:bg-[#13161C]"
-            >
-              {vault.tables.map((t) => (
-                <option key={t.name} value={t.name}>
-                  {t.name}
-                </option>
-              ))}
-            </select>
-            <a
-              href={`${baseExportUrl}?format=csv&table=${encodeURIComponent(csvTable)}`}
-              download={`${vault.id}-${csvTable}.csv`}
-              className="mt-3 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-[#2563EB] dark:text-slate-200"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>{lang === 'id' ? 'Unduh .csv' : 'Download .csv'}</span>
-            </a>
+            {vault.tables.length === 0 ? (
+              <div className="mt-2 text-xs text-slate-500 dark:text-[#9CA3AF]">
+                {lang === 'id' ? 'Belum ada tabel untuk diekspor.' : 'No tables to export yet.'}
+              </div>
+            ) : (
+              <>
+                <select
+                  value={effectiveCsvTable}
+                  onChange={(e) => setCsvTable(e.target.value)}
+                  className="mt-1.5 h-8 rounded border border-slate-300 bg-white px-2 font-mono text-[11px] dark:border-[#2A303E] dark:bg-[#13161C]"
+                >
+                  {vault.tables.map((t) => (
+                    <option key={t.name} value={t.name}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+                <a
+                  href={`${baseExportUrl}?format=csv&table=${encodeURIComponent(effectiveCsvTable)}`}
+                  download={`${vault.id}-${effectiveCsvTable}.csv`}
+                  className="mt-3 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-[#2563EB] dark:text-slate-200"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{lang === 'id' ? 'Unduh .csv' : 'Download .csv'}</span>
+                </a>
+              </>
+            )}
           </div>
         </div>
       </div>
