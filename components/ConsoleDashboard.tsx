@@ -41,7 +41,9 @@ import {
   type VaultMode,
   type VaultSummary,
 } from '@/shared/nurdb-core';
+import { resolveConsoleGateState } from '@/lib/console-state';
 import { useApp } from './AppProviders';
+import { ConsoleBootScreen } from './ConsoleBootScreen';
 import { ConsoleShell } from './ConsoleShell';
 import { ProjectIamPanel } from './ProjectIamPanel';
 
@@ -67,6 +69,7 @@ export function ConsoleDashboard() {
   const [projectTab, setProjectTab] = useState<ProjectWorkspaceTab>('apps');
 
   const [loadingConsole, setLoadingConsole] = useState(false);
+  const [loadedForUserSub, setLoadedForUserSub] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [search, setSearch] = useState('');
@@ -154,6 +157,8 @@ export function ConsoleDashboard() {
           setProjects([]);
           setVaults([]);
           setActiveProjectId(null);
+          setLoadedForUserSub(null);
+          setLoadingConsole(false);
         }
       });
       return () => {
@@ -161,12 +166,15 @@ export function ConsoleDashboard() {
       };
     }
 
+    const currentSub = user.sub;
     const urlProject =
       typeof window !== 'undefined'
         ? new URLSearchParams(window.location.search).get('project')
         : null;
 
     (async () => {
+      setLoadingConsole(true);
+      setErrorMsg(null);
       try {
         const res = await fetch('/api/vaults', {
           credentials: 'same-origin',
@@ -203,7 +211,10 @@ export function ConsoleDashboard() {
       } catch {
         if (!cancelled) setErrorMsg('Koneksi ke layanan konsol terganggu.');
       } finally {
-        if (!cancelled) setLoadingConsole(false);
+        if (!cancelled) {
+          setLoadedForUserSub(currentSub);
+          setLoadingConsole(false);
+        }
       }
     })();
 
@@ -517,21 +528,28 @@ export function ConsoleDashboard() {
     setTimeout(() => setCopiedId(null), 1500);
   };
 
-  // Loading state
-  if (sessionLoading) {
+  const gateState = resolveConsoleGateState({
+    sessionLoading,
+    userSub: user?.sub ?? null,
+    loadedForUserSub,
+    loadingConsole,
+    account,
+    projectCount: projects.length,
+    errorMsg,
+  });
+
+  // Unified full-screen boot loader (session check + D1 account/workspace hydration)
+  if (gateState === 'booting') {
     return (
-      <ConsoleShell>
-        <div className="flex min-h-[55vh] items-center justify-center">
-          <div className="text-sm text-slate-500 dark:text-[#9CA3AF]">
-            {lang === 'id' ? 'Memeriksa sesi akun...' : 'Checking account session...'}
-          </div>
-        </div>
-      </ConsoleShell>
+      <ConsoleBootScreen
+        label={lang === 'id' ? 'Memuat Konsol NurDB...' : 'Loading NurDB Console...'}
+        sublabel="nurdb.vz.gay"
+      />
     );
   }
 
   // Sign-In Gate
-  if (!user) {
+  if (gateState === 'sign_in' || !user) {
     return (
       <ConsoleShell>
         <div className="mx-auto mt-10 max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-xs dark:border-[#232732] dark:bg-[#13161C]">
@@ -594,21 +612,37 @@ export function ConsoleDashboard() {
     );
   }
 
-  // Loading account profile
-  if (loadingConsole && !account) {
+  // Transient error state (never falsely shows the Activation card)
+  if (gateState === 'load_error') {
     return (
       <ConsoleShell>
-        <div className="flex min-h-[55vh] items-center justify-center">
-          <div className="text-sm text-slate-500 dark:text-[#9CA3AF]">
-            {lang === 'id' ? 'Memuat status layanan NurDB...' : 'Loading NurDB service status...'}
+        <div className="mx-auto mt-10 max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-xs dark:border-[#232732] dark:bg-[#13161C]">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-red-500/10 text-red-600 dark:text-red-400">
+            <AlertTriangle className="h-5 w-5" />
           </div>
+          <h1 className="mt-4 font-display text-lg font-bold text-slate-950 dark:text-white">
+            {lang === 'id' ? 'Gagal Memuat Ruang Kerja' : 'Failed to Load Workspace'}
+          </h1>
+          <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-[#9CA3AF]">
+            {errorMsg ||
+              (lang === 'id'
+                ? 'Koneksi ke layanan konsol sedang terganggu.'
+                : 'Connection to the console service was interrupted.')}
+          </p>
+          <button
+            type="button"
+            onClick={() => void loadWorkspace()}
+            className="mt-5 inline-flex h-10 items-center justify-center rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8]"
+          >
+            {lang === 'id' ? 'Muat Ulang Konsol' : 'Retry Console'}
+          </button>
         </div>
       </ConsoleShell>
     );
   }
 
-  // STATE A: Explicit 1-Click Activation Gate (bypassed if user already collaborates on shared projects)
-  if ((!account || account.status === 'not_activated' || !account.nurdbUuid) && projects.length === 0) {
+  // STATE A: Explicit 1-Click Activation Gate (ONLY when workspace has resolved and user is truly not_activated)
+  if (gateState === 'activation') {
     return (
       <ConsoleShell account={account}>
         <div className="mx-auto mt-6 max-w-2xl rounded-2xl border border-slate-200 bg-white p-8 shadow-xs dark:border-[#232732] dark:bg-[#13161C]">

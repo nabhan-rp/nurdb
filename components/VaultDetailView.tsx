@@ -27,6 +27,7 @@ import {
   type VaultSummary,
 } from '@/shared/nurdb-core';
 import { useApp } from './AppProviders';
+import { ConsoleBootScreen } from './ConsoleBootScreen';
 import { ConsoleShell } from './ConsoleShell';
 import { VaultOverviewTab } from './studio/VaultOverviewTab';
 import { GridsTab } from './studio/GridsTab';
@@ -59,6 +60,7 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
   const [allVaults, setAllVaults] = useState<VaultSummary[]>([]);
   const [activeTab, setActiveTab] = useState<StudioTabId>('grids');
   const [loading, setLoading] = useState(true);
+  const [loadedVaultKey, setLoadedVaultKey] = useState<string | null>(null);
   const [resuming, setResuming] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -121,6 +123,7 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
           setVault(null);
           setBranches([]);
           setErrorMsg(null);
+          setLoadedVaultKey(null);
           if (!sessionLoading) setLoading(false);
         }
       });
@@ -128,7 +131,10 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
         cancelled = true;
       };
     }
+    const targetKey = `${user.sub}:${vaultId}`;
     (async () => {
+      setLoading(true);
+      setErrorMsg(null);
       try {
         const [vaultRes, listRes] = await Promise.all([
           fetch(`/api/vaults/${encodeURIComponent(vaultId)}`, {
@@ -171,7 +177,10 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
       } catch {
         if (!cancelled) setErrorMsg('Gagal memuat data database.');
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          setLoadedVaultKey(targetKey);
+          setLoading(false);
+        }
       }
     })();
     return () => {
@@ -216,13 +225,16 @@ export function VaultDetailView({ vaultId }: { vaultId: string }) {
     { id: 'portable', label: '.nur', icon: FileArchive },
   ];
 
-  if (sessionLoading || loading) {
+  const isBootingVault =
+    sessionLoading ||
+    (user !== null && (loading || loadedVaultKey !== `${user.sub}:${vaultId}`));
+
+  if (isBootingVault) {
     return (
-      <ConsoleShell account={account} projects={projects} vaults={allVaults} activeVaultId={vaultId}>
-        <div className="flex min-h-[55vh] items-center justify-center text-sm text-slate-500 dark:text-[#9CA3AF]">
-          {lang === 'id' ? 'Memuat NURDB Studio...' : 'Loading NURDB Studio...'}
-        </div>
-      </ConsoleShell>
+      <ConsoleBootScreen
+        label={lang === 'id' ? 'Memuat NURDB Studio...' : 'Loading NURDB Studio...'}
+        sublabel={vaultId}
+      />
     );
   }
 
